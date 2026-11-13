@@ -1,0 +1,94 @@
+from fastapi import APIRouter, Depends, HTTPException, status, Query
+from sqlalchemy.orm import Session
+from typing import List, Optional
+from app.core.database import get_db
+from app.models.category import Category
+from app.schemas.category import CategoryCreate, CategoryUpdate, CategoryResponse
+from app.routers.auth import get_current_user
+from app.models.user import User, UserRole
+
+router = APIRouter(prefix="/categories", tags=["Categories"])
+
+@router.get("", response_model=List[CategoryResponse])
+@router.get("/", response_model=List[CategoryResponse])
+def get_categories(
+    active_only: bool = Query(False, description="Filter only active categories"),
+    db: Session = Depends(get_db)
+):
+    """List all categories with optional active filter."""
+    query = db.query(Category)
+    if active_only:
+        query = query.filter(Category.is_active == True)
+    return query.order_by(Category.display_order.asc(), Category.name.asc()).all()
+
+@router.get("/{category_id}", response_model=CategoryResponse)
+def get_category_by_id(category_id: int, db: Session = Depends(get_db)):
+    """Retrieve category details by ID."""
+    category = db.query(Category).filter(Category.id == category_id).first()
+    if not category:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found")
+    return category
+
+@router.post("", response_model=CategoryResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/", response_model=CategoryResponse, status_code=status.HTTP_201_CREATED)
+def create_category(
+    category_in: CategoryCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """🔒 Protected endpoint: Create a new category (Admin or Cashier)."""
+    if current_user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
+    
+    existing = db.query(Category).filter(
+        (Category.name == category_in.name) | (Category.slug == category_in.slug)
+    ).first()
+    if existing:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category name or slug already exists")
+    
+    category = Category(**category_in.dict())
+    db.add(category)
+    db.commit()
+    db.refresh(category)
+    return category
+
+@router.put("/{category_id}", response_model=CategoryResponse)
+def update_category(
+    category_id: int,
+    category_in: CategoryUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """🔒 Protected endpoint: Update category (Admin or Cashier)."""
+    if current_user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
+    
+    category = db.query(Category).filter(Category.id == category_id).first()
+    if not category:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found")
+    
+    update_data = category_in.dict(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(category, field, value)
+    
+    db.commit()
+    db.refresh(category)
+    return category
+
+@router.delete("/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_category(
+    category_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """🔒 Protected endpoint: Delete category (Admin only)."""
+    if current_user.role != UserRole.ADMIN.value:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin permission required")
+    
+    category = db.query(Category).filter(Category.id == category_id).first()
+    if not category:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found")
+    
+    db.delete(category)
+    db.commit()
+    return None

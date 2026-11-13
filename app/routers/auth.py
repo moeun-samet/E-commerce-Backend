@@ -1,0 +1,318 @@
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy.orm import Session
+from app.core.database import get_db
+from app.core.security import create_access_token, decode_access_token, verify_password, get_password_hash
+from app.models.user import User, UserRole
+from app.schemas.auth import (
+    GoogleLoginRequest,
+    LoginRequest,
+    RegisterRequest,
+    AdminLoginRequest,
+    UpdateProfileRequest,
+    CreateUserRequest,
+    UpdateUserRequest,
+    AuthResponse,
+    UserResponse
+)
+from app.services.auth_service import verify_google_token
+from typing import Optional
+
+router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+security = HTTPBearer(auto_error=True)
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: Session = Depends(get_db)
+) -> User:
+    """Dependency to retrieve authenticated user from Bearer JWT token."""
+    token = credentials.credentials
+    payload = decode_access_token(token)
+    if not payload or "sub" not in payload:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token is invalid or expired"
+        )
+    user = db.query(User).filter(User.id == int(payload["sub"])).first()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    if not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
+    return user
+
+@router.post("/login", response_model=AuthResponse)
+def user_login(request: LoginRequest, db: Session = Depends(get_db)):
+    """Authenticate any user (customer, driver, cashier, admin) with Email and Password."""
+    email_clean = request.email.strip().lower()
+    user = db.query(User).filter(User.email.ilike(email_clean)).first()
+    
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password"
+        )
+    
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is suspended or deactivated"
+        )
+    
+    if not user.hashed_password or not verify_password(request.password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password"
+        )
+    
+    access_token = create_access_token(subject=user.id)
+    return AuthResponse(
+        access_token=access_token,
+        token_type="bearer",
+        user=UserResponse.model_validate(user)
+    )
+
+@router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+def user_register(request: RegisterRequest, db: Session = Depends(get_db)):
+    """Register a new customer account."""
+    email_clean = request.email.strip().lower()
+    if not email_clean or "@" not in email_clean:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please provide a valid email address"
+        )
+    if not request.password or len(request.password.strip()) < 6:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must be at least 6 characters"
+        )
+    
+    existing = db.query(User).filter(User.email.ilike(email_clean)).first()
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="An account with this email already exists"
+        )
+    
+    new_user = User(
+        email=email_clean,
+        hashed_password=get_password_hash(request.password.strip()),
+        full_name=request.full_name.strip() if request.full_name else "Omni Customer",
+        phone=request.phone.strip() if request.phone else None,
+        role=UserRole.CUSTOMER.value,
+        is_active=True
+    )
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
+    
+    access_token = create_access_token(subject=new_user.id)
+    return AuthResponse(
+        access_token=access_token,
+        token_type="bearer",
+        user=UserResponse.model_validate(new_user)
+    )
+
+@router.post("/admin-login", response_model=AuthResponse)
+def admin_login(request: AdminLoginRequest, db: Session = Depends(get_db)):
+    """Authenticate Admin/Cashier with Email and Password."""
+    email_clean = request.email.strip().lower()
+    user = db.query(User).filter(User.email.ilike(email_clean)).first()
+    
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password"
+        )
+    
+    # Check if user has permission to access POS Admin
+    if user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: Account is not authorized for Admin / Cashier Dashboard."
+        )
+    
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is suspended or deactivated"
+        )
+    
+    # Verify password
+    if not user.hashed_password or not verify_password(request.password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password"
+        )
+    
+    access_token = create_access_token(subject=user.id)
+    return AuthResponse(
+        access_token=access_token,
+        token_type="bearer",
+        user=UserResponse.from_orm(user)
+    )
+
+@router.post("/google", response_model=AuthResponse)
+def login_with_google(request: GoogleLoginRequest, db: Session = Depends(get_db)):
+    """Authenticate with Google ID Token."""
+    profile = verify_google_token(request.id_token)
+    email = profile["email"].strip().lower()
+    
+    user = db.query(User).filter(User.email == email).first()
+    if not user:
+        # Default new Google signups to ADMIN if omni.com or customer
+        user = User(
+            email=email,
+            full_name=profile.get("full_name"),
+            avatar_url=profile.get("avatar_url"),
+            google_id=profile.get("google_id"),
+            role=UserRole.ADMIN.value if "admin" in email else UserRole.CUSTOMER.value,
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+    else:
+        if profile.get("avatar_url"):
+            user.avatar_url = profile["avatar_url"]
+        if profile.get("full_name"):
+            user.full_name = profile["full_name"]
+        if profile.get("google_id") and not user.google_id:
+            user.google_id = profile["google_id"]
+        db.commit()
+        db.refresh(user)
+        
+    access_token = create_access_token(subject=user.id)
+    return AuthResponse(
+        access_token=access_token,
+        token_type="bearer",
+        user=UserResponse.from_orm(user)
+    )
+
+@router.get("/me", response_model=UserResponse)
+def get_profile(current_user: User = Depends(get_current_user)):
+    """🔒 Protected endpoint: Get currently logged-in user profile."""
+    return UserResponse.from_orm(current_user)
+
+@router.put("/profile", response_model=UserResponse)
+def update_profile(
+    profile_in: UpdateProfileRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """🔒 Protected endpoint: Update full name, avatar, phone, or password."""
+    if profile_in.full_name is not None:
+        current_user.full_name = profile_in.full_name
+    if profile_in.phone is not None:
+        current_user.phone = profile_in.phone
+    if profile_in.avatar_url is not None:
+        current_user.avatar_url = profile_in.avatar_url
+    
+    if profile_in.new_password:
+        if current_user.hashed_password:
+            if not profile_in.current_password or not verify_password(profile_in.current_password, current_user.hashed_password):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Current password does not match"
+                )
+        current_user.hashed_password = get_password_hash(profile_in.new_password)
+    
+    db.commit()
+    db.refresh(current_user)
+    return UserResponse.from_orm(current_user)
+
+@router.get("/users", response_model=list[UserResponse])
+def list_users(
+    role: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """🔒 Protected: Get all users/staff (Admin only)."""
+    if current_user.role != UserRole.ADMIN.value:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin permission required")
+    query = db.query(User)
+    if role and role != "ALL":
+        query = query.filter(User.role == role)
+    return query.order_by(User.id.desc()).all()
+
+@router.post("/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+def create_user(
+    request: CreateUserRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """🔒 Protected: Create new staff or user account (Admin only)."""
+    if current_user.role != UserRole.ADMIN.value:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin permission required")
+    
+    email_clean = request.email.strip().lower()
+    existing = db.query(User).filter(User.email.ilike(email_clean)).first()
+    if existing:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email already registered")
+    
+    new_user = User(
+        email=email_clean,
+        full_name=request.full_name,
+        phone=request.phone,
+        role=request.role,
+        avatar_url=request.avatar_url,
+        hashed_password=get_password_hash(request.password) if request.password else None,
+        is_active=True
+    )
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
+    return UserResponse.from_orm(new_user)
+
+@router.put("/users/{user_id}", response_model=UserResponse)
+def update_user(
+    user_id: int,
+    request: UpdateUserRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """🔒 Protected: Update staff user info or role (Admin only)."""
+    if current_user.role != UserRole.ADMIN.value:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin permission required")
+    
+    target_user = db.query(User).filter(User.id == user_id).first()
+    if not target_user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    
+    if request.full_name is not None:
+        target_user.full_name = request.full_name
+    if request.phone is not None:
+        target_user.phone = request.phone
+    if request.role is not None:
+        target_user.role = request.role
+    if request.is_active is not None:
+        target_user.is_active = request.is_active
+    if request.avatar_url is not None:
+        target_user.avatar_url = request.avatar_url
+    if request.password:
+        target_user.hashed_password = get_password_hash(request.password)
+        
+    db.commit()
+    db.refresh(target_user)
+    return UserResponse.from_orm(target_user)
+
+@router.delete("/users/{user_id}")
+def delete_user(
+    user_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """🔒 Protected: Delete or deactivate staff/user (Admin only)."""
+    if current_user.role != UserRole.ADMIN.value:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin permission required")
+    
+    if current_user.id == user_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot delete your own admin account")
+    
+    target_user = db.query(User).filter(User.id == user_id).first()
+    if not target_user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    
+    db.delete(target_user)
+    db.commit()
+    return {"message": f"User #{user_id} deleted successfully"}
+

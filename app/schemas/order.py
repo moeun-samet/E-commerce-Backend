@@ -1,18 +1,18 @@
-from pydantic import BaseModel
-from typing import List, Optional
+from pydantic import BaseModel, Field
+from typing import List, Literal, Optional
 from datetime import datetime
 
 class OrderItemCreate(BaseModel):
-    product_id: int
-    quantity: int
+    product_id: int = Field(gt=0)
+    quantity: int = Field(gt=0)
 
 class OrderCreate(BaseModel):
-    order_type: str = "DELIVERY" # "DELIVERY", "DINE_IN", "TAKEAWAY"
+    order_type: Literal["DELIVERY", "DINE_IN", "TAKEAWAY"] = "DELIVERY"
     delivery_address: str
     contact_phone: str
     delivery_note: Optional[str] = None
     payment_method: str = "Cash on Delivery"
-    items: List[OrderItemCreate]
+    items: List[OrderItemCreate] = Field(min_length=1, max_length=100)
 
 class OrderItemResponse(BaseModel):
     id: int
@@ -44,6 +44,9 @@ class OrderResponse(BaseModel):
     driver_phone: Optional[str] = None
     driver_avatar: Optional[str] = None
     driver_plate_number: Optional[str] = None
+    driver_latitude: Optional[float] = None
+    driver_longitude: Optional[float] = None
+    driver_location_updated_at: Optional[datetime] = None
     estimated_delivery_minutes: Optional[int] = None
     created_at: datetime
     items: List[OrderItemResponse] = []
@@ -52,11 +55,25 @@ class OrderResponse(BaseModel):
         from_attributes = True
 
 class OrderStatusUpdate(BaseModel):
-    status: str # PENDING, CONFIRMED, PREPARING, OUT_FOR_DELIVERY, DELIVERED, CANCELLED
+    status: Literal["PENDING", "CONFIRMED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"]
+    driver_user_id: Optional[int] = Field(default=None, gt=0)
     driver_name: Optional[str] = None
     driver_phone: Optional[str] = None
     driver_plate_number: Optional[str] = None
-    payment_status: Optional[str] = None
+    estimated_delivery_minutes: Optional[int] = Field(default=None, ge=1, le=240)
+    payment_status: Optional[Literal["PENDING", "PAID"]] = None
+
+class DriverLocationUpdate(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+
+class DriverAssignmentOption(BaseModel):
+    id: int
+    full_name: Optional[str] = None
+    email: str
+    phone: Optional[str] = None
+    avatar_url: Optional[str] = None
+    active_orders: int = 0
 
 class DeliveryTrackingResponse(BaseModel):
     order_id: int
@@ -70,6 +87,9 @@ class DeliveryTrackingResponse(BaseModel):
     driver_phone: Optional[str] = None
     driver_avatar: Optional[str] = None
     driver_plate_number: Optional[str] = None
+    driver_latitude: Optional[float] = None
+    driver_longitude: Optional[float] = None
+    driver_location_updated_at: Optional[datetime] = None
     estimated_delivery_minutes: int
     total_amount: float
     created_at: datetime

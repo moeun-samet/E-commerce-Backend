@@ -1,6 +1,8 @@
 from pydantic import BaseModel, EmailStr
-from typing import Optional
+from typing import Literal, Optional
 from datetime import datetime
+
+StaffRole = Literal["admin", "cashier", "driver", "customer"]
 
 class GoogleLoginRequest(BaseModel):
     id_token: str
@@ -31,13 +33,13 @@ class CreateUserRequest(BaseModel):
     password: str
     full_name: Optional[str] = None
     phone: Optional[str] = None
-    role: str = "cashier"
+    role: StaffRole = "cashier"
     avatar_url: Optional[str] = None
 
 class UpdateUserRequest(BaseModel):
     full_name: Optional[str] = None
     phone: Optional[str] = None
-    role: Optional[str] = None
+    role: Optional[StaffRole] = None
     is_active: Optional[bool] = None
     password: Optional[str] = None
     avatar_url: Optional[str] = None

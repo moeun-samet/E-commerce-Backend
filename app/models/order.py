@@ -39,11 +39,15 @@ class Order(Base):
     contact_phone = Column(String, nullable=False)
     
     # Driver Info
-    driver_name = Column(String, default="ពិសិដ្ឋ - Piseth Express")
-    driver_phone = Column(String, default="+855 12 345 678")
-    driver_avatar = Column(String, default="https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80")
-    driver_plate_number = Column(String, default="1AB-8899")
+    driver_user_id = Column(Integer, nullable=True, index=True)
+    driver_name = Column(String, nullable=True)
+    driver_phone = Column(String, nullable=True)
+    driver_avatar = Column(String, nullable=True)
+    driver_plate_number = Column(String, nullable=True)
     estimated_delivery_minutes = Column(Integer, default=25)
+    driver_latitude = Column(Float, nullable=True)
+    driver_longitude = Column(Float, nullable=True)
+    driver_location_updated_at = Column(DateTime(timezone=True), nullable=True)
     
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))

@@ -1,10 +1,11 @@
 from sqlalchemy.orm import Session
-from sqlalchemy import text
+from sqlalchemy import DateTime, Float, Integer, inspect, text
 from app.models.product import Product
 from app.models.category import Category
 from app.models.branch import Branch
 from app.models.user import User, UserRole
 from app.core.security import get_password_hash
+from app.core.config import settings
 
 SAMPLE_CATEGORIES = [
     {
@@ -204,54 +205,50 @@ SAMPLE_PRODUCTS = [
 
 def migrate_and_seed(db: Session):
     """Ensure database schema is aligned and pre-populated."""
-    # 1. Apply column additions to users table if needed
-    try:
-        db.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS hashed_password VARCHAR;"))
-        db.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR;"))
+    inspector = inspect(db.get_bind())
+    if "users" in inspector.get_table_names():
+        existing_columns = {column["name"] for column in inspector.get_columns("users")}
+        for column_name in ("hashed_password", "phone"):
+            if column_name not in existing_columns:
+                db.execute(text(f"ALTER TABLE users ADD COLUMN {column_name} VARCHAR"))
         db.commit()
-    except Exception as e:
-        db.rollback()
-        print(f"[Notice] Alter table column check: {e}")
 
-    # 2. Seed Admin user
-    admin_email = "admin@omni.com"
-    admin = db.query(User).filter(User.email == admin_email).first()
-    if not admin:
-        admin = User(
-            email=admin_email,
-            full_name="Omni Super Admin",
-            phone="+855 12 999 888",
-            avatar_url="https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80",
-            role=UserRole.ADMIN.value,
-            hashed_password=get_password_hash("AdminPassword123!"),
-            is_active=True
+    if "orders" in inspector.get_table_names():
+        existing_columns = {column["name"] for column in inspector.get_columns("orders")}
+        new_columns = {
+            "driver_user_id": Integer(),
+            "driver_latitude": Float(),
+            "driver_longitude": Float(),
+            "driver_location_updated_at": DateTime(timezone=True),
+        }
+        for column_name, column_type in new_columns.items():
+            if column_name not in existing_columns:
+                sql_type = column_type.compile(dialect=db.get_bind().dialect)
+                db.execute(
+                    text(f"ALTER TABLE orders ADD COLUMN {column_name} {sql_type}")
+                )
+        db.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_orders_driver_user_id "
+                "ON orders (driver_user_id)"
+            )
         )
-        db.add(admin)
         db.commit()
-        print("[OK] Admin user created: admin@omni.com / AdminPassword123!")
-    else:
-        # Update admin credentials if password was empty
-        if not admin.hashed_password:
-            admin.hashed_password = get_password_hash("AdminPassword123!")
-            admin.role = UserRole.ADMIN.value
+
+    if settings.SEED_ADMIN_EMAIL and settings.SEED_ADMIN_PASSWORD:
+        admin_email = settings.SEED_ADMIN_EMAIL.strip().lower()
+        admin = db.query(User).filter(User.email == admin_email).first()
+        if not admin:
+            db.add(
+                User(
+                    email=admin_email,
+                    full_name="Omni Administrator",
+                    role=UserRole.ADMIN.value,
+                    hashed_password=get_password_hash(settings.SEED_ADMIN_PASSWORD),
+                    is_active=True,
+                )
+            )
             db.commit()
-
-    # Cashier user
-    cashier_email = "cashier@omni.com"
-    cashier = db.query(User).filter(User.email == cashier_email).first()
-    if not cashier:
-        cashier = User(
-            email=cashier_email,
-            full_name="Sopheap Cashier",
-            phone="+855 12 777 666",
-            avatar_url="https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=200&q=80",
-            role=UserRole.CASHIER.value,
-            hashed_password=get_password_hash("Cashier123!"),
-            is_active=True
-        )
-        db.add(cashier)
-        db.commit()
-        print("[OK] Cashier user created: cashier@omni.com / Cashier123!")
 
     # 3. Seed Categories
     if db.query(Category).count() == 0:

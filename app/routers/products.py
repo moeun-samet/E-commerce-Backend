@@ -4,12 +4,18 @@ from typing import List, Optional
 from app.core.database import get_db
 from app.models.product import Product
 from app.models.user import User
-from app.schemas.product import ProductResponse, ProductCreate, ProductUpdate
-from app.routers.auth import get_current_user
+from app.schemas.product import (
+    ProductResponse,
+    PublicProductResponse,
+    ProductCreate,
+    ProductUpdate,
+)
+from app.routers.auth import require_admin, require_staff
+from app.services.realtime import realtime_hub
 
 router = APIRouter(prefix="/products", tags=["Products"])
 
-@router.get("", response_model=List[ProductResponse])
+@router.get("", response_model=List[PublicProductResponse])
 def get_products(
     category: Optional[str] = Query(None, description="Filter by category e.g. Burgers, Pizza, Drinks"),
     search: Optional[str] = Query(None, description="Search by product name or barcode"),
@@ -28,13 +34,20 @@ def get_products(
         query = query.filter(Product.is_featured == featured)
     return query.all()
 
+@router.get("/admin/all", response_model=List[ProductResponse])
+def get_all_products_admin(
+    current_user: User = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    return db.query(Product).order_by(Product.name.asc()).all()
+
 @router.get("/categories", response_model=List[str])
 def get_categories(db: Session = Depends(get_db)):
     """Public: Retrieve distinct product categories."""
     categories = db.query(Product.category).distinct().all()
     return [c[0] for c in categories]
 
-@router.get("/{product_id}", response_model=ProductResponse)
+@router.get("/{product_id}", response_model=PublicProductResponse)
 def get_product(product_id: int, db: Session = Depends(get_db)):
     """Public: Retrieve single product by ID."""
     product = db.query(Product).filter(Product.id == product_id).first()
@@ -45,37 +58,39 @@ def get_product(product_id: int, db: Session = Depends(get_db)):
 @router.post("", response_model=ProductResponse, status_code=status.HTTP_201_CREATED)
 def create_product(
     product_in: ProductCreate, 
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_staff),
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Admin / Cashier creates a new product."""
-    product = Product(**product_in.dict())
+    product = Product(**product_in.model_dump())
     db.add(product)
     db.commit()
     db.refresh(product)
+    _publish_product_update(product)
     return product
 
 @router.put("/{product_id}", response_model=ProductResponse)
 def update_product(
     product_id: int, 
     product_in: ProductUpdate, 
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_staff),
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Admin / Cashier updates an existing product."""
     product = db.query(Product).filter(Product.id == product_id).first()
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
-    for key, value in product_in.dict(exclude_unset=True).items():
+    for key, value in product_in.model_dump(exclude_unset=True).items():
         setattr(product, key, value)
     db.commit()
     db.refresh(product)
+    _publish_product_update(product)
     return product
 
 @router.delete("/{product_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_product(
     product_id: int, 
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Admin deletes a product."""
@@ -84,4 +99,22 @@ def delete_product(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
     db.delete(product)
     db.commit()
+    realtime_hub.publish(
+        "catalog",
+        {"type": "product.deleted", "data": {"product_id": product_id}},
+    )
+    realtime_hub.publish(
+        "orders",
+        {"type": "product.deleted", "data": {"product_id": product_id}},
+    )
     return None
+
+
+def _publish_product_update(product: Product) -> None:
+    event = {
+        "type": "product.updated",
+        "data": {"product_id": product.id, "stock": product.stock},
+    }
+    realtime_hub.publish("catalog", event)
+    realtime_hub.publish("inventory", event)
+    realtime_hub.publish("orders", event)

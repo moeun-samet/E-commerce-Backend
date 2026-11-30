@@ -3,7 +3,7 @@ from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from app.core.config import settings
 
-# Neon PostgreSQL connection engine with pre-ping and connection recycle
+# PostgreSQL connection engine with pre-ping and connection recycle
 engine = create_engine(
     settings.SQLALCHEMY_DATABASE_URI,
     pool_size=10,

@@ -39,3 +39,21 @@ class ProductResponse(ProductBase):
 
     class Config:
         from_attributes = True
+
+class PublicProductResponse(BaseModel):
+    barcode: Optional[str] = None
+    name: str
+    description: Optional[str] = None
+    price: float
+    original_price: Optional[float] = None
+    image_url: Optional[str] = None
+    category: str
+    rating: Optional[float] = 4.8
+    delivery_time_mins: Optional[int] = 20
+    is_featured: Optional[bool] = False
+    stock: Optional[int] = 100
+    id: int
+    created_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True

@@ -1,20 +1,21 @@
 # 🚀 E-Commerce & POS Delivery Backend API
 
-An enterprise-grade, high-performance REST API built with **FastAPI**, **Neon Cloud PostgreSQL (Serverless)**, **SQLAlchemy 2.0**, and **Cloudinary CDN Media Storage**. Fully compatible with web dashboards, mobile apps, and microservices.
+An API built with **FastAPI**, **PostgreSQL**, **SQLAlchemy 2.0**, and optional **Cloudinary** media storage. It serves the admin web and Flutter clients.
 
 ---
 
 ## 🌟 Key Features
 
 - **⚡ Fast & Modern:** Built on FastAPI with asynchronous performance and Python 3.12 support.
-- **🐘 Cloud Database:** Integrated with Neon Cloud Serverless PostgreSQL with auto-migration and auto-seeding.
+- **🐘 Database:** PostgreSQL, with a local Docker Compose service for development.
 - **🔐 Multi-Role JWT Security:**
   - `admin`: Full system control (inventory, users, branches, orders).
   - `cashier`: Point of Sale order entry and receipt management.
-  - `driver`: Real-time order status updates and delivery tracking.
+  - `driver`: View assigned deliveries and send foreground GPS updates.
   - `customer`: Product browsing, cart checkout, and live order tracking.
 - **☁️ Cloudinary Storage:** Direct cloud media uploads for product photos and user avatars.
-- **📡 Real-Time Order Tracking:** Real-time delivery timeline steps and status updates.
+- **📡 Real-Time Events:** Authenticated WebSocket notifications for order and inventory changes.
+- **🛵 Driver Tracking:** Driver-owned location updates are broadcast to authorized order and staff clients.
 - **🌐 100% CORS & Khmer UTF-8 Ready:** Seamless integration with React/Next.js and Flutter clients.
 
 ---
@@ -90,6 +91,51 @@ The server will start at:
 - **Interactive Swagger Docs:** `http://127.0.0.1:8000/docs`
 - **ReDoc Documentation:** `http://127.0.0.1:8000/redoc`
 
+### Backend Workflow Tests
+```bash
+python -m unittest discover -s tests -v
+```
+
+## Real-Time Event Contract
+
+- `GET /api/v1/orders/ws/admin`: Admin/cashier order and inventory event stream.
+- `GET /api/v1/orders/ws/{order_id}`: Order-owner tracking event stream.
+- Send `{"type":"auth","token":"<JWT>"}` immediately after connecting.
+- Events include `order.created`, `order.updated`, `product.updated`,
+  `product.deleted`, `inventory.updated`, and `driver.location`.
+- `GET /api/v1/orders/drivers`: Staff-only active driver list for dispatch.
+- `GET /api/v1/orders/driver/assigned`: Driver-only list of active assigned orders.
+- `POST /api/v1/orders/{order_id}/location`: Driver-only GPS update for an order
+  assigned to that driver and currently `OUT_FOR_DELIVERY`.
+
+The current event hub is process-local and intended for one API worker. Add a
+shared pub/sub broker before scaling to multiple backend replicas. Driver
+location updates are stored as the latest point on each order; historical route
+recording and background location collection are not enabled.
+
+## Database backups and recovery
+
+The root Docker Compose stack includes `db_backup`. It creates a separate
+read-only `omni_backup` role, takes a PostgreSQL custom-format snapshot
+immediately and every 24 hours by default, validates each archive and SHA-256
+checksum, and retains 14 days. Tune `BACKUP_INTERVAL_SECONDS` and
+`BACKUP_RETENTION_DAYS` in the root `.env`; keep the backup password different
+from the application database password. The default schedule can lose up to
+24 hours of recent writes.
+
+Backups are written to `backups/postgres` on the host. To validate and restore
+one, run from the project root:
+
+```powershell
+.\scripts\restore_postgres_backup.ps1 -BackupFile "omni_pos_YYYYMMDDTHHMMSSZ.dump"
+```
+
+Recovery first restores to a separate database. Promoting it requires typing
+`RESTORE`; the current database is preserved with a timestamped name. These
+local snapshots cannot protect against host or disk compromise. Replicate them
+to independent, access-restricted or immutable off-site storage and test
+restores regularly.
+
 ---
 
 ## ☁️ Deploying to Render (Render.com)
@@ -101,7 +147,7 @@ The server will start at:
 4. Connect the `E-commerce-Backend` repository.
 5. Render will automatically read `render.yaml`.
 6. Fill in the required environment variables:
-   - `DATABASE_URL`: Your Neon PostgreSQL connection string.
+   - `DATABASE_URL`: Your PostgreSQL connection string.
    - `SECRET_KEY`: A strong random string for JWT.
    - `CLOUDINARY_CLOUD_NAME`: Your Cloudinary cloud name.
    - `CLOUDINARY_API_KEY`: Your Cloudinary API key.
@@ -118,34 +164,15 @@ The server will start at:
    - **Runtime:** `Python 3`
    - **Build Command:** `pip install -r requirements.txt`
    - **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-4. Under **Environment Variables**, add:
-   | Key | Value |
-   |---|---|
-   | `PYTHON_VERSION` | `3.12.0` |
-   | `DATABASE_URL` | `postgresql://neondb_owner:npg_WQKMfo37jbAG@ep-solitary-recipe-b5pn7utj-pooler.c-7.us-east-2.aws.neon.tech/neondb?sslmode=require` |
-   | `SECRET_KEY` | `SUPER_SECRET_KEY_FOR_JWT_AUTHENTICATION_OMNI_POS_2026_SECURE` |
-   | `ALGORITHM` | `HS256` |
-   | `ACCESS_TOKEN_EXPIRE_MINUTES` | `10080` |
-   | `CLOUDINARY_CLOUD_NAME` | `dedbijrpm` |
-   | `CLOUDINARY_API_KEY` | `214689579787225` |
-   | `CLOUDINARY_API_SECRET` | `iSMOjoiGU7zjAjCskUXELQHGU8o` |
-   | `CLOUDINARY_URL` | `cloudinary://214689579787225:iSMOjoiGU7zjAjCskUXELQHGU8o@dedbijrpm` |
-   | `GOOGLE_CLIENT_ID` | `643600505402-qfbt52mg2j51v9jmnam1cso3mslpnhhi.apps.googleusercontent.com` |
-5. Click **Create Web Service**. Render will build and deploy your API live!
+4. Configure `DATABASE_URL`, a unique `SECRET_KEY` (at least 32 characters),
+   `ENVIRONMENT=production`, `CORS_ORIGINS`, and any optional OAuth/media values
+   in the provider's private environment settings. Never copy credentials from
+   source files or commit them to the repository.
+5. Provision the first administrator through a secure one-time process; do not
+   enable demo or default accounts in production.
 
----
-
-## 🔑 Default Accounts (Pre-Seeded)
-
-- **Admin Account:**
-  - Email: `admin@omni.com`
-  - Password: `admin123`
-  - Role: `admin`
-
-- **Cashier Account:**
-  - Email: `cashier@omni.com`
-  - Password: `cashier123`
-  - Role: `cashier`
+The in-memory WebSocket event hub is intended for a single API process. Use a
+shared broker such as Redis before running multiple API replicas.
 
 ---
 

@@ -41,6 +41,40 @@ def get_current_user(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
     return user
 
+def require_staff(current_user: User = Depends(get_current_user)) -> User:
+    if current_user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Staff permission required",
+        )
+    return current_user
+
+def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    if current_user.role != UserRole.ADMIN.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin permission required",
+        )
+    return current_user
+
+def ensure_active_admin_remains(db: Session, target_user: User) -> None:
+    if target_user.role != UserRole.ADMIN.value or not target_user.is_active:
+        return
+
+    active_admin_count = (
+        db.query(User)
+        .filter(
+            User.role == UserRole.ADMIN.value,
+            User.is_active.is_(True),
+        )
+        .count()
+    )
+    if active_admin_count <= 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot deactivate or demote the last active administrator",
+        )
+
 @router.post("/login", response_model=AuthResponse)
 def user_login(request: LoginRequest, db: Session = Depends(get_db)):
     """Authenticate any user (customer, driver, cashier, admin) with Email and Password."""
@@ -166,7 +200,7 @@ def login_with_google(request: GoogleLoginRequest, db: Session = Depends(get_db)
             full_name=profile.get("full_name"),
             avatar_url=profile.get("avatar_url"),
             google_id=profile.get("google_id"),
-            role=UserRole.ADMIN.value if "admin" in email else UserRole.CUSTOMER.value,
+            role=UserRole.CUSTOMER.value,
         )
         db.add(user)
         db.commit()
@@ -277,6 +311,16 @@ def update_user(
     target_user = db.query(User).filter(User.id == user_id).first()
     if not target_user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    if (
+        target_user.role == UserRole.ADMIN.value
+        and target_user.is_active
+        and (
+            (request.role is not None and request.role != UserRole.ADMIN.value)
+            or request.is_active is False
+        )
+    ):
+        ensure_active_admin_remains(db, target_user)
     
     if request.full_name is not None:
         target_user.full_name = request.full_name

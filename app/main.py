@@ -12,28 +12,28 @@ from app.routers import (
 )
 from app.services.seed_data import migrate_and_seed
 
-# Automatically create missing tables in Neon PostgreSQL
+# Create missing tables before serving requests.
 Base.metadata.create_all(bind=engine)
 
-# Run migrations and seed data
-try:
-    with SessionLocal() as db:
-        migrate_and_seed(db)
-except Exception as e:
-    print(f"[Warning] Migration / seeding warning: {e}")
+with SessionLocal() as db:
+    migrate_and_seed(db)
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
-    description="Enterprise POS & Delivery REST API with Neon PostgreSQL, Cloudinary, and Google Auth.",
+    description="Omni POS and delivery API with authenticated real-time order events.",
     docs_url="/docs",
     redoc_url="/redoc"
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=[
+        origin.strip()
+        for origin in settings.CORS_ORIGINS.split(",")
+        if origin.strip()
+    ],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -49,8 +49,8 @@ app.include_router(branches_router, prefix=settings.API_V1_STR)
 def root():
     return {
         "project": "Omni Delivery & POS Ecosystem API",
-        "database": "Neon Cloud PostgreSQL",
-        "cloud_storage": "Cloudinary",
+        "database": "PostgreSQL",
+        "cloud_storage": "Cloudinary" if settings.CLOUDINARY_CLOUD_NAME else "Not configured",
         "auth": "Google OAuth 2.0 & Admin JWT",
         "docs": "/docs",
         "status": "Online"

@@ -141,6 +141,18 @@ def create_order(
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Customer places a new delivery order."""
+    if (order_in.delivery_latitude is None) != (
+        order_in.delivery_longitude is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Both delivery coordinates must be provided together",
+        )
+    if order_in.order_type != "DELIVERY" and order_in.delivery_latitude is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Delivery coordinates are only valid for delivery orders",
+        )
     if not order_in.items:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Order items cannot be empty")
 
@@ -210,6 +222,8 @@ def create_order(
         delivery_address=order_in.delivery_address,
         delivery_note=order_in.delivery_note,
         contact_phone=order_in.contact_phone,
+        delivery_latitude=order_in.delivery_latitude,
+        delivery_longitude=order_in.delivery_longitude,
         estimated_delivery_minutes=25,
         items=items_to_create
     )
@@ -270,6 +284,8 @@ def get_delivery_tracking(
         delivery_address=order.delivery_address,
         delivery_note=order.delivery_note,
         contact_phone=order.contact_phone,
+        delivery_latitude=order.delivery_latitude,
+        delivery_longitude=order.delivery_longitude,
         driver_name=order.driver_name,
         driver_phone=order.driver_phone,
         driver_avatar=order.driver_avatar,

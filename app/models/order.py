@@ -37,6 +37,8 @@ class Order(Base):
     delivery_address = Column(String, nullable=False)
     delivery_note = Column(String, nullable=True)
     contact_phone = Column(String, nullable=False)
+    delivery_latitude = Column(Float, nullable=True)
+    delivery_longitude = Column(Float, nullable=True)
     
     # Driver Info
     driver_user_id = Column(Integer, nullable=True, index=True)

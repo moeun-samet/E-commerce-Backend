@@ -11,6 +11,8 @@ class OrderCreate(BaseModel):
     delivery_address: str
     contact_phone: str
     delivery_note: Optional[str] = None
+    delivery_latitude: Optional[float] = Field(default=None, ge=-90, le=90)
+    delivery_longitude: Optional[float] = Field(default=None, ge=-180, le=180)
     payment_method: str = "Cash on Delivery"
     items: List[OrderItemCreate] = Field(min_length=1, max_length=100)
 
@@ -40,6 +42,8 @@ class OrderResponse(BaseModel):
     delivery_address: str
     delivery_note: Optional[str] = None
     contact_phone: str
+    delivery_latitude: Optional[float] = None
+    delivery_longitude: Optional[float] = None
     driver_name: Optional[str] = None
     driver_phone: Optional[str] = None
     driver_avatar: Optional[str] = None
@@ -83,6 +87,8 @@ class DeliveryTrackingResponse(BaseModel):
     delivery_address: str
     delivery_note: Optional[str] = None
     contact_phone: str
+    delivery_latitude: Optional[float] = None
+    delivery_longitude: Optional[float] = None
     driver_name: Optional[str] = None
     driver_phone: Optional[str] = None
     driver_avatar: Optional[str] = None

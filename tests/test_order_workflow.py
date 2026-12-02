@@ -1,13 +1,14 @@
 import unittest
 
 from fastapi import HTTPException
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 from app.core.database import Base
 from app.models.order import OrderStatus
 from app.models.product import Product
 from app.models.user import User, UserRole
+from app.services.seed_data import migrate_and_seed
 from app.routers.orders import (
     create_order,
     get_delivery_tracking,
@@ -103,6 +104,55 @@ class OrderWorkflowTests(unittest.TestCase):
             get_delivery_tracking(order.id, self.other_customer, self.session)
 
         self.assertEqual(raised.exception.status_code, 403)
+
+    def test_delivery_coordinates_are_saved_and_returned_for_tracking(self):
+        order = create_order(
+            OrderCreate(
+                order_type="DELIVERY",
+                delivery_address="Test destination",
+                contact_phone="+85512345678",
+                delivery_latitude=11.5621,
+                delivery_longitude=104.916,
+                items=[OrderItemCreate(product_id=self.product.id, quantity=1)],
+            ),
+            self.customer,
+            self.session,
+        )
+
+        self.assertEqual(order.delivery_latitude, 11.5621)
+        self.assertEqual(order.delivery_longitude, 104.916)
+
+        tracking = get_delivery_tracking(order.id, self.customer, self.session)
+        self.assertEqual(tracking.delivery_latitude, 11.5621)
+        self.assertEqual(tracking.delivery_longitude, 104.916)
+
+    def test_delivery_coordinates_must_be_provided_as_a_pair(self):
+        order = OrderCreate(
+            order_type="DELIVERY",
+            delivery_address="Test destination",
+            contact_phone="+85512345678",
+            delivery_latitude=11.5621,
+            items=[OrderItemCreate(product_id=self.product.id, quantity=1)],
+        )
+
+        with self.assertRaises(HTTPException) as raised:
+            create_order(order, self.customer, self.session)
+
+        self.assertEqual(raised.exception.status_code, 422)
+
+    def test_existing_database_migration_adds_destination_coordinates(self):
+        self.session.execute(text("ALTER TABLE orders DROP COLUMN delivery_latitude"))
+        self.session.execute(text("ALTER TABLE orders DROP COLUMN delivery_longitude"))
+        self.session.commit()
+
+        migrate_and_seed(self.session)
+
+        columns = {
+            column["name"]
+            for column in inspect(self.engine).get_columns("orders")
+        }
+        self.assertIn("delivery_latitude", columns)
+        self.assertIn("delivery_longitude", columns)
 
     def test_invalid_order_status_transition_is_rejected(self):
         order = self._create_order(1)

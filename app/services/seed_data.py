@@ -220,6 +220,8 @@ def migrate_and_seed(db: Session):
             "driver_latitude": Float(),
             "driver_longitude": Float(),
             "driver_location_updated_at": DateTime(timezone=True),
+            "delivery_latitude": Float(),
+            "delivery_longitude": Float(),
         }
         for column_name, column_type in new_columns.items():
             if column_name not in existing_columns:

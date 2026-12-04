@@ -28,11 +28,17 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        origin.strip()
-        for origin in settings.CORS_ORIGINS.split(",")
-        if origin.strip()
-    ],
+    allow_origins=list(
+        {
+            *(
+                origin.strip()
+                for origin in settings.CORS_ORIGINS.split(",")
+                if origin.strip()
+            ),
+            "https://e-commerce-frontend-nine-lime.vercel.app",
+        }
+    ),
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],

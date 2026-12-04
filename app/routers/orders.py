@@ -1,6 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from typing import List
@@ -17,6 +17,7 @@ from app.schemas.order import (
     DriverLocationUpdate,
 )
 from app.routers.auth import decode_access_token, get_current_user, require_staff
+from app.services.email_service import send_order_confirmation_email
 from app.services.realtime import realtime_hub
 
 router = APIRouter(prefix="/orders", tags=["Orders & Delivery Tracking"])
@@ -137,6 +138,7 @@ async def customer_order_events(websocket: WebSocket, order_id: int):
 @router.post("", response_model=OrderResponse, status_code=status.HTTP_201_CREATED)
 def create_order(
     order_in: OrderCreate,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -231,6 +233,14 @@ def create_order(
     db.add(new_order)
     db.commit()
     db.refresh(new_order)
+    background_tasks.add_task(
+        send_order_confirmation_email,
+        current_user.email,
+        new_order.id,
+        new_order.total_amount,
+        new_order.delivery_address,
+        [(it.product_name, it.quantity, it.subtotal) for it in new_order.items],
+    )
     _publish_order_event(new_order, "order.created")
     for product_id, remaining_stock in changed_stock.items():
         realtime_hub.publish(

@@ -208,15 +208,25 @@ def create_order(
         db.refresh(product, attribute_names=["stock"])
         changed_stock[product_id] = product.stock
 
+    promo_code = (order_in.promo_code or "").strip().upper()
     delivery_fee = 1.50 if order_in.order_type == "DELIVERY" else 0.0
-    total_amount = round(subtotal + delivery_fee, 2)
+    if order_in.order_type == "DELIVERY" and (promo_code == "FREESHIP" or subtotal >= 25.0):
+        delivery_fee = 0.0
+
+    discount = 0.0
+    if promo_code == "OMNI20":
+        discount = round(subtotal * 0.20, 2)
+    elif promo_code == "SAVE5" and subtotal >= 15.0:
+        discount = 5.0
+
+    total_amount = round(max(0.0, subtotal + delivery_fee - discount), 2)
 
     new_order = Order(
         user_id=current_user.id,
         order_type=order_in.order_type,
         subtotal=subtotal,
         delivery_fee=delivery_fee,
-        discount=0.0,
+        discount=discount,
         total_amount=total_amount,
         payment_method=order_in.payment_method,
         payment_status="PENDING",

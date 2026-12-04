@@ -14,6 +14,7 @@ class OrderCreate(BaseModel):
     delivery_latitude: Optional[float] = Field(default=None, ge=-90, le=90)
     delivery_longitude: Optional[float] = Field(default=None, ge=-180, le=180)
     payment_method: str = "Cash on Delivery"
+    promo_code: Optional[str] = None
     items: List[OrderItemCreate] = Field(min_length=1, max_length=100)
 
 class OrderItemResponse(BaseModel):

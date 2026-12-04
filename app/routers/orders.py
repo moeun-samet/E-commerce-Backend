@@ -423,6 +423,58 @@ def driver_mark_delivered(
     _publish_order_event(order, "order.updated")
     return order
 
+@router.post("/{order_id}/driver/accept", response_model=OrderResponse)
+def driver_accept_order(
+    order_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """🔒 Protected: Assigned driver accepts a delivery assignment."""
+    if current_user.role != UserRole.DRIVER.value:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Driver access required")
+
+    order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
+    if not order:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+    if order.driver_user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Order is not assigned to you")
+    if order.status != OrderStatus.OUT_FOR_DELIVERY.value:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Order is not out for delivery")
+
+    order.driver_accept_status = "ACCEPTED"
+    db.commit()
+    db.refresh(order)
+    _publish_order_event(order, "order.updated")
+    return order
+
+@router.post("/{order_id}/driver/decline", response_model=OrderResponse)
+def driver_decline_order(
+    order_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """🔒 Protected: Assigned driver declines an order so Admin can reassign."""
+    if current_user.role != UserRole.DRIVER.value:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Driver access required")
+
+    order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
+    if not order:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+    if order.driver_user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Order is not assigned to you")
+    if order.status != OrderStatus.OUT_FOR_DELIVERY.value:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Order is not out for delivery")
+
+    order.driver_accept_status = "DECLINED"
+    order.driver_user_id = None
+    order.driver_latitude = None
+    order.driver_longitude = None
+    order.driver_location_updated_at = None
+    db.commit()
+    db.refresh(order)
+    _publish_order_event(order, "order.updated")
+    return order
+
 @router.get("/admin/all", response_model=List[OrderResponse])
 def get_all_orders_admin(
     current_user: User = Depends(require_staff),
@@ -475,6 +527,7 @@ def update_order_status(
             order.driver_longitude = None
             order.driver_location_updated_at = None
         order.driver_user_id = driver.id
+        order.driver_accept_status = "PENDING"
         order.driver_name = driver.full_name or driver.email
         order.driver_phone = driver.phone
         order.driver_avatar = driver.avatar_url

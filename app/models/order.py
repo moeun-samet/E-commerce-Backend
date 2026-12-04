@@ -46,6 +46,7 @@ class Order(Base):
     driver_phone = Column(String, nullable=True)
     driver_avatar = Column(String, nullable=True)
     driver_plate_number = Column(String, nullable=True)
+    driver_accept_status = Column(String, nullable=True) # "PENDING", "ACCEPTED", "DECLINED"
     estimated_delivery_minutes = Column(Integer, default=25)
     driver_latitude = Column(Float, nullable=True)
     driver_longitude = Column(Float, nullable=True)

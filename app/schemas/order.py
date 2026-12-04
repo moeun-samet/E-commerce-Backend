@@ -48,6 +48,7 @@ class OrderResponse(BaseModel):
     driver_phone: Optional[str] = None
     driver_avatar: Optional[str] = None
     driver_plate_number: Optional[str] = None
+    driver_accept_status: Optional[str] = None
     driver_latitude: Optional[float] = None
     driver_longitude: Optional[float] = None
     driver_location_updated_at: Optional[datetime] = None
@@ -93,6 +94,7 @@ class DeliveryTrackingResponse(BaseModel):
     driver_phone: Optional[str] = None
     driver_avatar: Optional[str] = None
     driver_plate_number: Optional[str] = None
+    driver_accept_status: Optional[str] = None
     driver_latitude: Optional[float] = None
     driver_longitude: Optional[float] = None
     driver_location_updated_at: Optional[datetime] = None

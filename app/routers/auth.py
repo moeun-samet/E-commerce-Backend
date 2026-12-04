@@ -159,11 +159,11 @@ def admin_login(request: AdminLoginRequest, db: Session = Depends(get_db)):
             detail="Invalid email or password"
         )
     
-    # Check if user has permission to access POS Admin
-    if user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value]:
+    # Check if user has permission to access POS / Driver Web Portal
+    if user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value, UserRole.DRIVER.value]:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied: Account is not authorized for Admin / Cashier Dashboard."
+            detail="Access denied: Account is not authorized for Staff / Driver Portal."
         )
     
     if not user.is_active:

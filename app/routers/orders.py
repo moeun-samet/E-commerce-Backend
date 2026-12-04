@@ -396,6 +396,33 @@ def update_driver_location(
     realtime_hub.publish(f"order:{order.id}", event)
     return {"order_id": order.id, "updated_at": order.driver_location_updated_at}
 
+@router.post("/{order_id}/driver/deliver", response_model=OrderResponse)
+def driver_mark_delivered(
+    order_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """🔒 Protected: Assigned driver marks an out-for-delivery order as DELIVERED."""
+    if current_user.role != UserRole.DRIVER.value:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Driver access required")
+
+    order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
+    if not order:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+    if order.driver_user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Order is not assigned to you")
+    if order.status != OrderStatus.OUT_FOR_DELIVERY.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Order cannot move from {order.status} to {OrderStatus.DELIVERED.value}",
+        )
+
+    order.status = OrderStatus.DELIVERED.value
+    db.commit()
+    db.refresh(order)
+    _publish_order_event(order, "order.updated")
+    return order
+
 @router.get("/admin/all", response_model=List[OrderResponse])
 def get_all_orders_admin(
     current_user: User = Depends(require_staff),

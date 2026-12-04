@@ -1,5 +1,5 @@
 from sqlalchemy.orm import Session
-from sqlalchemy import DateTime, Float, Integer, inspect, text
+from sqlalchemy import DateTime, Float, Integer, String, inspect, text
 from app.models.product import Product
 from app.models.category import Category
 from app.models.branch import Branch
@@ -220,6 +220,7 @@ def migrate_and_seed(db: Session):
             "driver_latitude": Float(),
             "driver_longitude": Float(),
             "driver_location_updated_at": DateTime(timezone=True),
+            "driver_accept_status": String(),
             "delivery_latitude": Float(),
             "delivery_longitude": Float(),
         }

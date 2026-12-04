@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     SEED_ADMIN_EMAIL: str = ""
     SEED_ADMIN_PASSWORD: str = ""
 
+    # Optional Resend transactional email service
+    RESEND_API_KEY: str = ""
+    RESEND_FROM_EMAIL: str = "Omni Delivery <onboarding@resend.dev>"
+
     @model_validator(mode="after")
     def validate_production_secrets(self):
         if self.ENVIRONMENT.lower() == "production":

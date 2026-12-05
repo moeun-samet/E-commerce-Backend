@@ -226,28 +226,32 @@ def create_order(
             )
             .first()
         )
-        if candidate is not None:
-            exp = candidate.expires_at
-            if exp is not None and exp.tzinfo is None:
-                exp = exp.replace(tzinfo=timezone.utc)
-            if (exp is None or exp >= now) and subtotal >= (candidate.min_order_amount or 0.0):
-                applied_card = candidate
-                if candidate.discount_type == "FREE_SHIPPING":
-                    if order_in.order_type == "DELIVERY":
-                        delivery_fee = 0.0
-                elif candidate.discount_type == "PERCENT":
-                    discount = round(subtotal * (candidate.discount_value / 100.0), 2)
-                elif candidate.discount_type == "FIXED":
-                    discount = round(min(subtotal, candidate.discount_value), 2)
-
-    if order_in.order_type == "DELIVERY" and (subtotal >= 25.0 or (applied_card is None and promo_code == "FREESHIP")):
-        delivery_fee = 0.0
-
-    if applied_card is None:
-        if promo_code == "OMNI20":
-            discount = round(subtotal * 0.20, 2)
-        elif promo_code == "SAVE5" and subtotal >= 15.0:
-            discount = 5.0
+        if candidate is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="លេខសម្ងាត់កាតបញ្ចុះតម្លៃមិនត្រឹមត្រូវ ឬមិនមែនជារបស់គណនីនេះទេ។",
+            )
+        exp = candidate.expires_at
+        if exp is not None and exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if exp is not None and exp < now:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="កាតបញ្ចុះតម្លៃនេះបានផុតកំណត់ហើយ។",
+            )
+        if subtotal < (candidate.min_order_amount or 0.0):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"ការកុម្ម៉ង់ត្រូវមានយ៉ាងតិច ${candidate.min_order_amount:.2f} ដើម្បីប្រើកាតនេះ។",
+            )
+        applied_card = candidate
+        if candidate.discount_type == "FREE_SHIPPING":
+            if order_in.order_type == "DELIVERY":
+                delivery_fee = 0.0
+        elif candidate.discount_type == "PERCENT":
+            discount = round(subtotal * (candidate.discount_value / 100.0), 2)
+        elif candidate.discount_type == "FIXED":
+            discount = round(min(subtotal, candidate.discount_value), 2)
 
     total_amount = round(max(0.0, subtotal + delivery_fee - discount), 2)
 

@@ -25,3 +25,4 @@ class User(Base):
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     orders = relationship("Order", back_populates="user", cascade="all, delete-orphan")
+    discount_cards = relationship("DiscountCard", back_populates="user", cascade="all, delete-orphan")

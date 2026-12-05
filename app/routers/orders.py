@@ -5,9 +5,11 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from typing import List
 from app.core.database import get_db, SessionLocal
+from app.models.discount_card import DiscountCard
 from app.models.order import Order, OrderItem, OrderStatus
 from app.models.product import Product
 from app.models.user import User, UserRole
+from app.routers.discount_cards import grant_order_reward_card
 from app.schemas.order import (
     OrderCreate, 
     OrderResponse, 
@@ -210,14 +212,42 @@ def create_order(
 
     promo_code = (order_in.promo_code or "").strip().upper()
     delivery_fee = 1.50 if order_in.order_type == "DELIVERY" else 0.0
-    if order_in.order_type == "DELIVERY" and (promo_code == "FREESHIP" or subtotal >= 25.0):
+    discount = 0.0
+    applied_card = None
+
+    if promo_code:
+        now = datetime.now(timezone.utc)
+        candidate = (
+            db.query(DiscountCard)
+            .filter(
+                DiscountCard.user_id == current_user.id,
+                func.upper(DiscountCard.code) == promo_code,
+                DiscountCard.is_used == False,  # noqa: E712
+            )
+            .first()
+        )
+        if candidate is not None:
+            exp = candidate.expires_at
+            if exp is not None and exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if (exp is None or exp >= now) and subtotal >= (candidate.min_order_amount or 0.0):
+                applied_card = candidate
+                if candidate.discount_type == "FREE_SHIPPING":
+                    if order_in.order_type == "DELIVERY":
+                        delivery_fee = 0.0
+                elif candidate.discount_type == "PERCENT":
+                    discount = round(subtotal * (candidate.discount_value / 100.0), 2)
+                elif candidate.discount_type == "FIXED":
+                    discount = round(min(subtotal, candidate.discount_value), 2)
+
+    if order_in.order_type == "DELIVERY" and (subtotal >= 25.0 or (applied_card is None and promo_code == "FREESHIP")):
         delivery_fee = 0.0
 
-    discount = 0.0
-    if promo_code == "OMNI20":
-        discount = round(subtotal * 0.20, 2)
-    elif promo_code == "SAVE5" and subtotal >= 15.0:
-        discount = 5.0
+    if applied_card is None:
+        if promo_code == "OMNI20":
+            discount = round(subtotal * 0.20, 2)
+        elif promo_code == "SAVE5" and subtotal >= 15.0:
+            discount = 5.0
 
     total_amount = round(max(0.0, subtotal + delivery_fee - discount), 2)
 
@@ -243,6 +273,12 @@ def create_order(
     db.add(new_order)
     db.commit()
     db.refresh(new_order)
+    if applied_card is not None:
+        applied_card.is_used = True
+        applied_card.used_order_id = new_order.id
+        db.commit()
+    total_user_orders = db.query(Order).filter(Order.user_id == current_user.id).count()
+    grant_order_reward_card(db, current_user.id, total_user_orders)
     background_tasks.add_task(
         send_order_confirmation_email,
         current_user.email,

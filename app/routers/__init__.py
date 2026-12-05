@@ -4,6 +4,7 @@ from app.routers.orders import router as orders_router
 from app.routers.uploads import router as uploads_router
 from app.routers.categories import router as categories_router
 from app.routers.branches import router as branches_router
+from app.routers.discount_cards import router as discount_cards_router
 
 __all__ = [
     "auth_router",
@@ -11,5 +12,6 @@ __all__ = [
     "orders_router",
     "uploads_router",
     "categories_router",
-    "branches_router"
+    "branches_router",
+    "discount_cards_router"
 ]

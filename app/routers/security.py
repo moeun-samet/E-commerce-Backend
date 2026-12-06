@@ -24,6 +24,11 @@ class SecuritySettingsUpdateRequest(BaseModel):
     alerts_enabled: bool = True
 
 
+class SecurityTestRequest(BaseModel):
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+
+
 def _require_admin(current_user: User) -> None:
     if current_user.role != UserRole.ADMIN.value:
         send_security_alert(
@@ -144,10 +149,24 @@ def auto_detect_telegram_chat_id(
 
 @router.post("/test")
 def test_telegram_alert(
+    payload: SecurityTestRequest | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     _require_admin(current_user)
+    if payload:
+        row = _get_or_create_setting(db)
+        changed = False
+        if payload.telegram_bot_token and payload.telegram_bot_token.strip():
+            row.telegram_bot_token = payload.telegram_bot_token.strip()
+            changed = True
+        if payload.telegram_chat_id and payload.telegram_chat_id.strip():
+            row.telegram_chat_id = payload.telegram_chat_id.strip()
+            changed = True
+        if changed:
+            db.commit()
+            invalidate_security_config_cache()
+
     token, chat_id, _ = _get_telegram_config()
     if not token:
         raise HTTPException(
@@ -174,4 +193,8 @@ def test_telegram_alert(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Telegram API error: {detail}",
         )
-    return {"message": "Test alert sent to Telegram!", "detail": detail}
+    return {
+        **_serialize_security(db),
+        "message": "Test alert sent to Telegram!",
+        "detail": detail,
+    }

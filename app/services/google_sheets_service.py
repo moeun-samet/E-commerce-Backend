@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -269,3 +270,13 @@ def trigger_auto_sync_if_enabled(db: Session) -> None:
                 db.commit()
         except Exception:
             db.rollback()
+
+
+def schedule_auto_sync_in_background() -> None:
+    def _runner():
+        from app.core.database import SessionLocal
+
+        with SessionLocal() as bg_db:
+            trigger_auto_sync_if_enabled(bg_db)
+
+    threading.Thread(target=_runner, daemon=True).start()

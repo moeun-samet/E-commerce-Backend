@@ -10,6 +10,7 @@ from app.models.order import Order, OrderItem, OrderStatus
 from app.models.product import Product
 from app.models.user import User, UserRole
 from app.routers.discount_cards import grant_order_reward_card
+from app.services.google_sheets_service import schedule_auto_sync_in_background
 from app.schemas.order import (
     OrderCreate, 
     OrderResponse, 
@@ -307,6 +308,7 @@ def create_order(
                 "data": {"product_id": product_id, "stock": remaining_stock},
             },
         )
+    schedule_auto_sync_in_background()
     return new_order
 
 @router.get("/my-orders", response_model=List[OrderResponse])
@@ -635,4 +637,5 @@ def update_order_status(
                 "data": {"product_id": product_id, "stock": remaining_stock},
             },
         )
+    schedule_auto_sync_in_background()
     return order

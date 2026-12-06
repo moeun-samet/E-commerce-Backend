@@ -11,6 +11,7 @@ from app.schemas.product import (
     ProductUpdate,
 )
 from app.routers.auth import require_admin, require_staff
+from app.services.google_sheets_service import schedule_auto_sync_in_background
 from app.services.realtime import realtime_hub
 
 router = APIRouter(prefix="/products", tags=["Products"])
@@ -67,6 +68,7 @@ def create_product(
     db.commit()
     db.refresh(product)
     _publish_product_update(product)
+    schedule_auto_sync_in_background()
     return product
 
 @router.put("/{product_id}", response_model=ProductResponse)
@@ -85,6 +87,7 @@ def update_product(
     db.commit()
     db.refresh(product)
     _publish_product_update(product)
+    schedule_auto_sync_in_background()
     return product
 
 @router.delete("/{product_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -103,6 +106,7 @@ def delete_product(
         "catalog",
         {"type": "product.deleted", "data": {"product_id": product_id}},
     )
+    schedule_auto_sync_in_background()
     realtime_hub.publish(
         "orders",
         {"type": "product.deleted", "data": {"product_id": product_id}},

@@ -145,14 +145,14 @@ def sync_all_data_to_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
             float(p.cost_price or 0),
             int(p.stock or 0),
             p.barcode or "",
-            "Yes" if p.is_available else "No",
+            "Yes" if (p.stock or 0) > 0 else "No",
         ]
         for p in products
     ]
     _upsert_worksheet(
         spreadsheet,
         "Products",
-        ["ID", "Name", "Category", "Price", "Cost", "Stock", "Barcode", "Available"],
+        ["ID", "Name", "Category", "Price", "Cost", "Stock", "Barcode", "In Stock"],
         product_rows,
     )
 

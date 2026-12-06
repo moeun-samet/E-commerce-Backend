@@ -1,3 +1,4 @@
+import json
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
@@ -330,6 +331,7 @@ def create_user(
         phone=request.phone,
         role=request.role,
         avatar_url=request.avatar_url,
+        permissions=json.dumps(request.permissions) if request.permissions is not None else None,
         hashed_password=get_password_hash(request.password) if request.password else None,
         is_active=True
     )
@@ -373,6 +375,8 @@ def update_user(
         target_user.is_active = request.is_active
     if request.avatar_url is not None:
         target_user.avatar_url = request.avatar_url
+    if request.permissions is not None:
+        target_user.permissions = json.dumps(request.permissions)
     if request.password:
         target_user.hashed_password = get_password_hash(request.password)
         

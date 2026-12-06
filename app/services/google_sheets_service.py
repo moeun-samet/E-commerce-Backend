@@ -84,6 +84,197 @@ def _get_gspread_client():
     return gspread.authorize(creds)
 
 
+def _style_worksheet(spreadsheet, ws, headers: List[str], total_rows: int) -> None:
+    """Apply clean table formatting, frozen header, filters, and image row heights."""
+    if total_rows < 1 or not headers:
+        return
+
+    sheet_id = ws.id
+    num_cols = len(headers)
+    has_images = "Image" in headers
+    data_row_height = 68 if has_images else 30
+
+    requests_payload: List[Dict[str, Any]] = [
+        {
+            "updateSheetProperties": {
+                "properties": {
+                    "sheetId": sheet_id,
+                    "gridProperties": {"frozenRowCount": 1},
+                },
+                "fields": "gridProperties.frozenRowCount",
+            }
+        },
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "startRowIndex": 0,
+                    "endRowIndex": 1,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": num_cols,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "backgroundColor": {"red": 0.118, "green": 0.306, "blue": 0.239},
+                        "textFormat": {
+                            "foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0},
+                            "fontSize": 10,
+                            "bold": True,
+                        },
+                        "horizontalAlignment": "CENTER",
+                        "verticalAlignment": "MIDDLE",
+                    }
+                },
+                "fields": "userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment)",
+            }
+        },
+        {
+            "updateDimensionProperties": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "dimension": "ROWS",
+                    "startIndex": 0,
+                    "endIndex": 1,
+                },
+                "properties": {"pixelSize": 38},
+                "fields": "pixelSize",
+            }
+        },
+        {
+            "updateBorders": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "startRowIndex": 0,
+                    "endRowIndex": total_rows,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": num_cols,
+                },
+                "top": {"style": "SOLID", "color": {"red": 0.80, "green": 0.84, "blue": 0.88}},
+                "bottom": {"style": "SOLID", "color": {"red": 0.80, "green": 0.84, "blue": 0.88}},
+                "left": {"style": "SOLID", "color": {"red": 0.80, "green": 0.84, "blue": 0.88}},
+                "right": {"style": "SOLID", "color": {"red": 0.80, "green": 0.84, "blue": 0.88}},
+                "innerHorizontal": {"style": "SOLID", "color": {"red": 0.89, "green": 0.91, "blue": 0.94}},
+                "innerVertical": {"style": "SOLID", "color": {"red": 0.89, "green": 0.91, "blue": 0.94}},
+            }
+        },
+        {
+            "autoResizeDimensions": {
+                "dimensions": {
+                    "sheetId": sheet_id,
+                    "dimension": "COLUMNS",
+                    "startIndex": 0,
+                    "endIndex": num_cols,
+                }
+            }
+        },
+        {
+            "setBasicFilter": {
+                "filter": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": 0,
+                        "endRowIndex": total_rows,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": num_cols,
+                    }
+                }
+            }
+        },
+    ]
+
+    if total_rows > 1:
+        requests_payload.append(
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": 1,
+                        "endRowIndex": total_rows,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": num_cols,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "verticalAlignment": "MIDDLE",
+                            "wrapStrategy": "CLIP",
+                            "textFormat": {"fontSize": 10},
+                        }
+                    },
+                    "fields": "userEnteredFormat(verticalAlignment,wrapStrategy,textFormat.fontSize)",
+                }
+            }
+        )
+        requests_payload.append(
+            {
+                "updateDimensionProperties": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "dimension": "ROWS",
+                        "startIndex": 1,
+                        "endIndex": total_rows,
+                    },
+                    "properties": {"pixelSize": data_row_height},
+                    "fields": "pixelSize",
+                }
+            }
+        )
+
+    if "Image URL" in headers:
+        url_col = headers.index("Image URL")
+        requests_payload.append(
+            {
+                "updateDimensionProperties": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "dimension": "COLUMNS",
+                        "startIndex": url_col,
+                        "endIndex": url_col + 1,
+                    },
+                    "properties": {"pixelSize": 220},
+                    "fields": "pixelSize",
+                }
+            }
+        )
+
+    if has_images:
+        img_col = headers.index("Image")
+        requests_payload.append(
+            {
+                "updateDimensionProperties": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "dimension": "COLUMNS",
+                        "startIndex": img_col,
+                        "endIndex": img_col + 1,
+                    },
+                    "properties": {"pixelSize": 96},
+                    "fields": "pixelSize",
+                }
+            }
+        )
+        if total_rows > 1:
+            requests_payload.append(
+                {
+                    "repeatCell": {
+                        "range": {
+                            "sheetId": sheet_id,
+                            "startRowIndex": 1,
+                            "endRowIndex": total_rows,
+                            "startColumnIndex": img_col,
+                            "endColumnIndex": img_col + 1,
+                        },
+                        "cell": {"userEnteredFormat": {"horizontalAlignment": "CENTER"}},
+                        "fields": "userEnteredFormat.horizontalAlignment",
+                    }
+                }
+            )
+
+    try:
+        spreadsheet.batch_update({"requests": requests_payload})
+    except Exception:
+        pass
+
+
 def _upsert_worksheet(spreadsheet, title: str, headers: List[str], rows: List[List[Any]]) -> None:
     try:
         ws = spreadsheet.worksheet(title)
@@ -93,9 +284,14 @@ def _upsert_worksheet(spreadsheet, title: str, headers: List[str], rows: List[Li
             rows=max(len(rows) + 20, 100),
             cols=max(len(headers), 10),
         )
+    needed_rows = max(len(rows) + 20, 100)
+    needed_cols = max(len(headers), 10)
+    if ws.row_count < needed_rows or ws.col_count < needed_cols:
+        ws.resize(rows=max(ws.row_count, needed_rows), cols=max(ws.col_count, needed_cols))
     ws.clear()
     payload = [headers] + rows
     ws.update(values=payload, range_name="A1", value_input_option="USER_ENTERED")
+    _style_worksheet(spreadsheet, ws, headers, len(payload))
 
 
 def sync_all_data_to_sheet(db: Session, sheet_id: str) -> Dict[str, int]:

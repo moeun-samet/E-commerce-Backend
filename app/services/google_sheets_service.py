@@ -147,13 +147,14 @@ def sync_all_data_to_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
             int(p.stock or 0),
             p.barcode or "",
             "Yes" if (p.stock or 0) > 0 else "No",
+            p.image_url or "",
         ]
         for p in products
     ]
     _upsert_worksheet(
         spreadsheet,
         "Products",
-        ["ID", "Name", "Category", "Price", "Cost", "Stock", "Barcode", "In Stock"],
+        ["ID", "Name", "Category", "Price", "Cost", "Stock", "Barcode", "In Stock", "Image URL"],
         product_rows,
     )
 
@@ -161,8 +162,8 @@ def sync_all_data_to_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
     _upsert_worksheet(
         spreadsheet,
         "Categories",
-        ["ID", "Name", "Description"],
-        [[c.id, c.name, c.description or ""] for c in categories],
+        ["ID", "Name", "Description", "Image URL"],
+        [[c.id, c.name, c.description or "", c.image_url or ""] for c in categories],
     )
 
     branches = db.query(Branch).order_by(Branch.id.asc()).all()
@@ -311,11 +312,15 @@ def pull_catalog_from_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
                 continue
             existing = db.query(Category).filter(Category.name == name).first()
             desc = str(row.get("Description") or "").strip() or None
+            raw_cat_img = str(row.get("Image URL") or "").strip()
+            cat_image_url = raw_cat_img if raw_cat_img.startswith(("http://", "https://")) else None
             if existing:
                 existing.description = desc
+                if cat_image_url:
+                    existing.image_url = cat_image_url
             else:
                 slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or f"cat-{updated_categories + 1}"
-                db.add(Category(name=name, slug=slug, description=desc, is_active=True))
+                db.add(Category(name=name, slug=slug, description=desc, image_url=cat_image_url, is_active=True))
             updated_categories += 1
     except Exception:
         pass
@@ -373,6 +378,8 @@ def pull_catalog_from_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
                 stock = 0
             category = str(row.get("Category") or "General").strip() or "General"
             barcode = str(row.get("Barcode") or "").strip() or None
+            raw_prod_img = str(row.get("Image URL") or "").strip()
+            image_url = raw_prod_img if raw_prod_img.startswith(("http://", "https://")) else None
             if existing:
                 existing.name = name
                 existing.category = category
@@ -381,6 +388,8 @@ def pull_catalog_from_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
                 existing.stock = stock
                 if barcode:
                     existing.barcode = barcode
+                if image_url:
+                    existing.image_url = image_url
             else:
                 db.add(
                     Product(
@@ -390,6 +399,7 @@ def pull_catalog_from_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
                         cost_price=cost_price,
                         stock=stock,
                         barcode=barcode,
+                        image_url=image_url,
                     )
                 )
             updated_products += 1

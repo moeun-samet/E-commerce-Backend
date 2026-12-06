@@ -66,6 +66,22 @@ def update_category(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found")
     
     update_data = category_in.dict(exclude_unset=True)
+    if "name" in update_data or "slug" in update_data:
+        new_name = update_data.get("name", category.name)
+        new_slug = update_data.get("slug", category.slug)
+        clash = (
+            db.query(Category)
+            .filter(
+                Category.id != category_id,
+                (Category.name == new_name) | (Category.slug == new_slug),
+            )
+            .first()
+        )
+        if clash:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Category name or slug already exists",
+            )
     for field, value in update_data.items():
         setattr(category, field, value)
     

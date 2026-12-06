@@ -66,6 +66,22 @@ def update_branch(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Branch not found")
     
     update_data = branch_in.dict(exclude_unset=True)
+    if "name" in update_data or "code" in update_data:
+        new_name = update_data.get("name", branch.name)
+        new_code = update_data.get("code", branch.code)
+        clash = (
+            db.query(Branch)
+            .filter(
+                Branch.id != branch_id,
+                (Branch.name == new_name) | (Branch.code == new_code),
+            )
+            .first()
+        )
+        if clash:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Branch name or code already exists",
+            )
     for field, value in update_data.items():
         setattr(branch, field, value)
     

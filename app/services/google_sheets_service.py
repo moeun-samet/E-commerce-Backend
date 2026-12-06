@@ -95,7 +95,7 @@ def _upsert_worksheet(spreadsheet, title: str, headers: List[str], rows: List[Li
         )
     ws.clear()
     payload = [headers] + rows
-    ws.update("A1", payload, value_input_option="USER_ENTERED")
+    ws.update(values=payload, range_name="A1", value_input_option="USER_ENTERED")
 
 
 def sync_all_data_to_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
@@ -273,12 +273,27 @@ def trigger_auto_sync_if_enabled(db: Session) -> None:
             db.rollback()
 
 
+_SYNC_LOCK = threading.Lock()
+_SYNC_PENDING = False
+
+
 def schedule_auto_sync_in_background() -> None:
+    global _SYNC_PENDING
+    with _SYNC_LOCK:
+        if _SYNC_PENDING:
+            return
+        _SYNC_PENDING = True
+
     def _runner():
+        global _SYNC_PENDING
         from app.core.database import SessionLocal
 
-        with SessionLocal() as bg_db:
-            trigger_auto_sync_if_enabled(bg_db)
+        try:
+            with SessionLocal() as bg_db:
+                trigger_auto_sync_if_enabled(bg_db)
+        finally:
+            with _SYNC_LOCK:
+                _SYNC_PENDING = False
 
     threading.Thread(target=_runner, daemon=True).start()
 
@@ -343,9 +358,19 @@ def pull_catalog_from_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
                     existing = None
             if not existing:
                 existing = db.query(Product).filter(Product.name == name).first()
-            price = float(row.get("Price") or 0)
-            cost_price = float(row.get("Cost") or 0) or None
-            stock = int(float(row.get("Stock") or 0))
+            try:
+                price = max(0.0, float(str(row.get("Price") or 0).replace("$", "").replace(",", "").strip() or 0))
+            except ValueError:
+                price = 0.0
+            try:
+                raw_cost = str(row.get("Cost") or 0).replace("$", "").replace(",", "").strip()
+                cost_price = max(0.0, float(raw_cost)) or None if raw_cost else None
+            except ValueError:
+                cost_price = None
+            try:
+                stock = max(0, int(float(str(row.get("Stock") or 0).replace(",", "").strip() or 0)))
+            except ValueError:
+                stock = 0
             category = str(row.get("Category") or "General").strip() or "General"
             barcode = str(row.get("Barcode") or "").strip() or None
             if existing:

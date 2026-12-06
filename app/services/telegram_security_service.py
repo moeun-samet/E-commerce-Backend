@@ -3,7 +3,7 @@ import os
 import threading
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 import requests
@@ -72,8 +72,11 @@ def _get_telegram_config() -> Tuple[str, str, bool]:
     return env_token or db_token, env_chat_id or db_chat_id, db_enabled
 
 
+_CAMBODIA_TZ = timezone(timedelta(hours=7))
+
+
 def send_telegram_raw(token: str, chat_id: str, title: str, details: Dict[str, object]) -> Tuple[bool, str]:
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    now_str = datetime.now(_CAMBODIA_TZ).strftime("%Y-%m-%d %I:%M:%S %p (ICT)")
     lines = [f"<b>{html.escape(title)}</b>"]
     for key, val in details.items():
         if val is None or val == "":

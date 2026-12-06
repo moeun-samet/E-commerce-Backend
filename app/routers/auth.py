@@ -1,9 +1,10 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import create_access_token, decode_access_token, verify_password, get_password_hash
 from app.models.user import User, UserRole
+from app.models.activity_log import LoginActivityLog
 from app.schemas.auth import (
     GoogleLoginRequest,
     LoginRequest,
@@ -75,30 +76,68 @@ def ensure_active_admin_remains(db: Session, target_user: User) -> None:
             detail="Cannot deactivate or demote the last active administrator",
         )
 
+def _extract_client_ip(http_request: Request) -> str:
+    forwarded_for = http_request.headers.get("x-forwarded-for")
+    if forwarded_for:
+        return forwarded_for.split(",")[0].strip()
+    if http_request.client and http_request.client.host:
+        return http_request.client.host
+    return "unknown"
+
+
+def _record_login_activity(
+    db: Session,
+    http_request: Request,
+    email: str,
+    user: Optional[User] = None,
+    login_method: str = "password",
+    status_value: str = "success",
+) -> None:
+    try:
+        log = LoginActivityLog(
+            user_id=user.id if user else None,
+            email=email,
+            full_name=user.full_name if user else None,
+            role=user.role if user else None,
+            login_method=login_method,
+            ip_address=_extract_client_ip(http_request),
+            user_agent=(http_request.headers.get("user-agent") or "")[:300] or None,
+            status=status_value,
+        )
+        db.add(log)
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
 @router.post("/login", response_model=AuthResponse)
-def user_login(request: LoginRequest, db: Session = Depends(get_db)):
+def user_login(request: LoginRequest, http_request: Request, db: Session = Depends(get_db)):
     """Authenticate any user (customer, driver, cashier, admin) with Email and Password."""
     email_clean = request.email.strip().lower()
     user = db.query(User).filter(User.email.ilike(email_clean)).first()
     
     if not user:
+        _record_login_activity(db, http_request, email_clean, None, "password", "failed")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password"
         )
     
     if not user.is_active:
+        _record_login_activity(db, http_request, email_clean, user, "password", "blocked")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is suspended or deactivated"
         )
     
     if not user.hashed_password or not verify_password(request.password, user.hashed_password):
+        _record_login_activity(db, http_request, email_clean, user, "password", "failed")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password"
         )
     
+    _record_login_activity(db, http_request, email_clean, user, "password", "success")
     access_token = create_access_token(subject=user.id)
     return AuthResponse(
         access_token=access_token,
@@ -179,6 +218,7 @@ def admin_login(request: AdminLoginRequest, db: Session = Depends(get_db)):
             detail="Invalid email or password"
         )
     
+    _record_login_activity(db, http_request, email, user, "google", "success")
     access_token = create_access_token(subject=user.id)
     return AuthResponse(
         access_token=access_token,
@@ -187,7 +227,7 @@ def admin_login(request: AdminLoginRequest, db: Session = Depends(get_db)):
     )
 
 @router.post("/google", response_model=AuthResponse)
-def login_with_google(request: GoogleLoginRequest, db: Session = Depends(get_db)):
+def login_with_google(request: GoogleLoginRequest, http_request: Request, db: Session = Depends(get_db)):
     """Authenticate with Google ID Token."""
     profile = verify_google_token(request.id_token)
     email = profile["email"].strip().lower()
@@ -215,6 +255,7 @@ def login_with_google(request: GoogleLoginRequest, db: Session = Depends(get_db)
         db.commit()
         db.refresh(user)
         
+    _record_login_activity(db, http_request, email, user, "google", "success")
     access_token = create_access_token(subject=user.id)
     return AuthResponse(
         access_token=access_token,
@@ -359,4 +400,41 @@ def delete_user(
     db.delete(target_user)
     db.commit()
     return {"message": f"User #{user_id} deleted successfully"}
+
+
+@router.get("/activity-logs")
+def get_login_activity_logs(
+    limit: int = 150,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Admin-only endpoint: List recent login activity logs."""
+    if current_user.role != UserRole.ADMIN.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin permission required",
+        )
+
+    safe_limit = max(1, min(limit, 500))
+    logs = (
+        db.query(LoginActivityLog)
+        .order_by(LoginActivityLog.created_at.desc(), LoginActivityLog.id.desc())
+        .limit(safe_limit)
+        .all()
+    )
+    return [
+        {
+            "id": log.id,
+            "user_id": log.user_id,
+            "email": log.email,
+            "full_name": log.full_name,
+            "role": log.role,
+            "login_method": log.login_method,
+            "ip_address": log.ip_address,
+            "user_agent": log.user_agent,
+            "status": log.status,
+            "created_at": log.created_at.isoformat() if log.created_at else None,
+        }
+        for log in logs
+    ]
 

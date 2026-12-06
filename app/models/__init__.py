@@ -3,6 +3,7 @@ from app.models.product import Product
 from app.models.order import Order, OrderItem, OrderStatus, OrderType
 from app.models.category import Category
 from app.models.branch import Branch
+from app.models.activity_log import LoginActivityLog
 
 __all__ = [
     "User",
@@ -13,5 +14,6 @@ __all__ = [
     "OrderStatus",
     "OrderType",
     "Category",
-    "Branch"
+    "Branch",
+    "LoginActivityLog"
 ]

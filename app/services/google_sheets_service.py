@@ -159,12 +159,25 @@ def _style_worksheet(spreadsheet, ws, headers: List[str], total_rows: int) -> No
                     "startColumnIndex": 0,
                     "endColumnIndex": num_cols,
                 },
-                "top": {"style": "SOLID", "color": {"red": 0.78, "green": 0.82, "blue": 0.87}},
-                "bottom": {"style": "SOLID", "color": {"red": 0.78, "green": 0.82, "blue": 0.87}},
-                "left": {"style": "SOLID", "color": {"red": 0.78, "green": 0.82, "blue": 0.87}},
-                "right": {"style": "SOLID", "color": {"red": 0.78, "green": 0.82, "blue": 0.87}},
-                "innerHorizontal": {"style": "SOLID", "color": {"red": 0.89, "green": 0.91, "blue": 0.94}},
-                "innerVertical": {"style": "SOLID", "color": {"red": 0.89, "green": 0.91, "blue": 0.94}},
+                "top": {"style": "SOLID_MEDIUM", "color": {"red": 0.118, "green": 0.306, "blue": 0.239}},
+                "bottom": {"style": "SOLID_MEDIUM", "color": {"red": 0.118, "green": 0.306, "blue": 0.239}},
+                "left": {"style": "SOLID_MEDIUM", "color": {"red": 0.118, "green": 0.306, "blue": 0.239}},
+                "right": {"style": "SOLID_MEDIUM", "color": {"red": 0.118, "green": 0.306, "blue": 0.239}},
+                "innerHorizontal": {"style": "SOLID", "color": {"red": 0.80, "green": 0.84, "blue": 0.88}},
+                "innerVertical": {"style": "SOLID", "color": {"red": 0.80, "green": 0.84, "blue": 0.88}},
+            }
+        },
+        {
+            "updateBorders": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "startRowIndex": 0,
+                    "endRowIndex": 1,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": num_cols,
+                },
+                "bottom": {"style": "SOLID_MEDIUM", "color": {"red": 0.078, "green": 0.216, "blue": 0.169}},
+                "innerVertical": {"style": "SOLID", "color": {"red": 0.169, "green": 0.416, "blue": 0.329}},
             }
         },
         {
@@ -312,11 +325,29 @@ def _style_worksheet(spreadsheet, ws, headers: List[str], total_rows: int) -> No
                             "userEnteredFormat": {
                                 "horizontalAlignment": "CENTER",
                                 "verticalAlignment": "MIDDLE",
-                                "backgroundColor": {"red": 0.945, "green": 0.961, "blue": 0.976},
+                                "backgroundColor": {"red": 0.973, "green": 0.980, "blue": 0.988},
                                 "padding": {"top": 6, "bottom": 6, "left": 8, "right": 8},
                             }
                         },
                         "fields": "userEnteredFormat(horizontalAlignment,verticalAlignment,backgroundColor,padding)",
+                    }
+                }
+            )
+            requests_payload.append(
+                {
+                    "updateBorders": {
+                        "range": {
+                            "sheetId": sheet_id,
+                            "startRowIndex": 1,
+                            "endRowIndex": total_rows,
+                            "startColumnIndex": img_col,
+                            "endColumnIndex": img_col + 1,
+                        },
+                        "top": {"style": "SOLID", "color": {"red": 0.58, "green": 0.64, "blue": 0.72}},
+                        "bottom": {"style": "SOLID", "color": {"red": 0.58, "green": 0.64, "blue": 0.72}},
+                        "left": {"style": "SOLID", "color": {"red": 0.58, "green": 0.64, "blue": 0.72}},
+                        "right": {"style": "SOLID", "color": {"red": 0.58, "green": 0.64, "blue": 0.72}},
+                        "innerHorizontal": {"style": "SOLID", "color": {"red": 0.58, "green": 0.64, "blue": 0.72}},
                     }
                 }
             )
@@ -412,7 +443,7 @@ def sync_all_data_to_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
     for p in products:
         img_url = (p.image_url or "").strip()
         img_formula = (
-            f'=IMAGE("{img_url.replace(chr(34), "")}", 1)'
+            f'=IMAGE("{img_url.replace(chr(34), "")}", 4, 68, 68)'
             if img_url.startswith(("http://", "https://"))
             else ""
         )
@@ -441,7 +472,7 @@ def sync_all_data_to_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
     for c in categories:
         cat_img = (c.image_url or "").strip()
         cat_formula = (
-            f'=IMAGE("{cat_img.replace(chr(34), "")}", 1)'
+            f'=IMAGE("{cat_img.replace(chr(34), "")}", 4, 68, 68)'
             if cat_img.startswith(("http://", "https://"))
             else ""
         )

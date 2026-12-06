@@ -3,9 +3,14 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.models.deleted_backup import DeletedBackup
 from app.models.security_setting import SecuritySetting
 from app.models.user import User, UserRole
 from app.routers.auth import get_current_user
+from app.services.backup_restore_service import (
+    restore_all_backups,
+    restore_single_backup,
+)
 from app.services.telegram_security_service import (
     _get_telegram_config,
     detect_latest_chat_id,
@@ -22,6 +27,7 @@ class SecuritySettingsUpdateRequest(BaseModel):
     telegram_bot_token: str | None = None
     telegram_chat_id: str | None = None
     alerts_enabled: bool = True
+    auto_reload_deleted_data: bool = False
 
 
 class SecurityTestRequest(BaseModel):
@@ -64,11 +70,16 @@ def _mask_token(token: str) -> str:
 def _serialize_security(db: Session) -> dict:
     row = _get_or_create_setting(db)
     effective_token, effective_chat_id, effective_enabled = _get_telegram_config()
+    pending_backups = (
+        db.query(DeletedBackup).filter(DeletedBackup.restored_at.is_(None)).count()
+    )
     return {
         "token_configured": bool(effective_token),
         "token_masked": _mask_token(effective_token),
         "telegram_chat_id": effective_chat_id,
         "alerts_enabled": bool(effective_enabled),
+        "auto_reload_deleted_data": bool(row.auto_reload_deleted_data),
+        "pending_backups": pending_backups,
         "active_blocks": get_active_block_count(),
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
@@ -99,6 +110,7 @@ def update_security_settings(
     if payload.telegram_chat_id is not None:
         row.telegram_chat_id = payload.telegram_chat_id.strip() or None
     row.alerts_enabled = payload.alerts_enabled
+    row.auto_reload_deleted_data = payload.auto_reload_deleted_data
 
     db.commit()
     db.refresh(row)
@@ -197,4 +209,71 @@ def test_telegram_alert(
         **_serialize_security(db),
         "message": "Test alert sent to Telegram!",
         "detail": detail,
+    }
+
+
+@router.get("/backups")
+def list_deleted_backups(
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_admin(current_user)
+    safe_limit = max(1, min(limit, 300))
+    rows = (
+        db.query(DeletedBackup)
+        .order_by(DeletedBackup.deleted_at.desc(), DeletedBackup.id.desc())
+        .limit(safe_limit)
+        .all()
+    )
+    return [
+        {
+            "id": b.id,
+            "entity_type": b.entity_type,
+            "entity_id": b.entity_id,
+            "entity_label": b.entity_label,
+            "deleted_by": b.deleted_by,
+            "deleted_at": b.deleted_at.isoformat() if b.deleted_at else None,
+            "restored_at": b.restored_at.isoformat() if b.restored_at else None,
+        }
+        for b in rows
+    ]
+
+
+@router.post("/backups/restore-all")
+def restore_all_deleted_backups(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_admin(current_user)
+    count = restore_all_backups(db, current_user.email)
+    return {
+        **_serialize_security(db),
+        "restored_count": count,
+        "message": f"Reloaded {count} deleted records back into the database!",
+    }
+
+
+@router.post("/backups/{backup_id}/restore")
+def restore_deleted_backup_item(
+    backup_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_admin(current_user)
+    try:
+        backup = restore_single_backup(db, backup_id, current_user.email)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    return {
+        **_serialize_security(db),
+        "restored_item": {
+            "id": backup.id,
+            "entity_type": backup.entity_type,
+            "entity_label": backup.entity_label,
+            "restored_at": backup.restored_at.isoformat() if backup.restored_at else None,
+        },
     }

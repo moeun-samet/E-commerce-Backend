@@ -476,6 +476,12 @@ def delete_user(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     
     deleted_email = target_user.email
+    from app.services.backup_restore_service import protect_or_archive_delete
+
+    auto_reloaded = protect_or_archive_delete(db, "user", target_user, current_user.email)
+    if auto_reloaded:
+        return {"message": f"Anti-Delete Guard active: User #{user_id} was auto-reloaded and preserved!"}
+
     db.delete(target_user)
     db.commit()
     send_security_alert(

@@ -11,6 +11,7 @@ from app.schemas.product import (
     ProductUpdate,
 )
 from app.routers.auth import require_admin, require_staff
+from app.services.backup_restore_service import protect_or_archive_delete
 from app.services.google_sheets_service import schedule_auto_sync_in_background
 from app.services.realtime import realtime_hub
 from app.services.telegram_security_service import send_security_alert
@@ -102,6 +103,9 @@ def delete_product(
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
     deleted_name = product.name
+    auto_reloaded = protect_or_archive_delete(db, "product", product, current_user.email)
+    if auto_reloaded:
+        return None
     db.delete(product)
     db.commit()
     realtime_hub.publish(

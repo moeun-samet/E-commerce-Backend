@@ -1,4 +1,6 @@
+import atexit
 from contextlib import asynccontextmanager
+import threading
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -42,8 +44,34 @@ with engine.begin() as conn:
 with SessionLocal() as db:
     migrate_and_seed(db)
 
+_shutdown_lock = threading.Lock()
+_shutdown_notified = False
+
+
+def _notify_server_shutdown_once(reason: str = "Render spin-down or restart") -> None:
+    global _shutdown_notified
+    with _shutdown_lock:
+        if _shutdown_notified:
+            return
+        _shutdown_notified = True
+    send_security_alert_sync(
+        "🔴 Server Closed / Shutdown",
+        {
+            "Service": settings.PROJECT_NAME,
+            "Environment": settings.ENVIRONMENT,
+            "Status": reason,
+        },
+    )
+
+
+atexit.register(_notify_server_shutdown_once, "Process exit / server stopped")
+
+
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
+    global _shutdown_notified
+    with _shutdown_lock:
+        _shutdown_notified = False
     send_security_alert(
         "🟢 Server Woke Up / Online",
         {
@@ -55,14 +83,7 @@ async def lifespan(app_instance: FastAPI):
     try:
         yield
     finally:
-        send_security_alert_sync(
-            "😴 Server Going to Sleep / Shutdown",
-            {
-                "Service": settings.PROJECT_NAME,
-                "Environment": settings.ENVIRONMENT,
-                "Status": "Render spin-down or restart",
-            },
-        )
+        _notify_server_shutdown_once("Render spin-down or graceful shutdown")
 
 
 _is_production = settings.ENVIRONMENT.strip().lower() == "production"

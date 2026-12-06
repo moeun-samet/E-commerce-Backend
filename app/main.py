@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import inspect, text
 from app.core.config import settings
 from app.core.database import engine, Base, SessionLocal
 from app.routers import (
@@ -15,6 +16,11 @@ from app.services.seed_data import migrate_and_seed
 
 # Create missing tables before serving requests.
 Base.metadata.create_all(bind=engine)
+
+with engine.begin() as conn:
+    cols = {col["name"] for col in inspect(conn).get_columns("users")}
+    if "permissions" not in cols:
+        conn.execute(text("ALTER TABLE users ADD COLUMN permissions TEXT"))
 
 with SessionLocal() as db:
     migrate_and_seed(db)

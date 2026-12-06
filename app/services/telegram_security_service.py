@@ -110,6 +110,14 @@ def send_security_alert(title: str, details: Dict[str, object]) -> None:
     threading.Thread(target=_post, daemon=True).start()
 
 
+def send_security_alert_sync(title: str, details: Dict[str, object]) -> None:
+    """Send alert synchronously (used during server shutdown/sleep)."""
+    token, chat_id, enabled = _get_telegram_config()
+    if not enabled or not token or not chat_id:
+        return
+    send_telegram_raw(token, chat_id, title, details)
+
+
 def detect_latest_chat_id(token: str) -> Optional[Dict[str, str]]:
     try:
         resp = requests.get(

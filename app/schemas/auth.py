@@ -57,21 +57,29 @@ class UserResponse(BaseModel):
     is_active: bool = True
     permissions: Optional[List[str]] = None
     created_at: Optional[datetime] = None
+    new_access_token: Optional[str] = None
 
     @field_validator("permissions", mode="before")
     @classmethod
     def parse_permissions(cls, value):
         if value is None or isinstance(value, list):
             return value
+        if isinstance(value, dict):
+            return [str(k).strip() for k, v in value.items() if v and str(k).strip()]
         if isinstance(value, str):
             raw = value.strip()
             if not raw:
                 return None
-            try:
-                parsed = json.loads(raw)
-                return parsed if isinstance(parsed, list) else None
-            except Exception:
-                return None
+            if raw.startswith("[") or raw.startswith("{"):
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, list):
+                        return [str(p).strip() for p in parsed if str(p).strip()]
+                    if isinstance(parsed, dict):
+                        return [str(k).strip() for k, v in parsed.items() if v and str(k).strip()]
+                except Exception:
+                    return None
+            return [p.strip() for p in raw.split(",") if p.strip()]
         return None
 
     class Config:

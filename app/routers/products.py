@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from app.core.database import get_db
+from app.models.order import OrderItem
 from app.models.product import Product
 from app.models.user import User
 from app.schemas.product import (
@@ -11,7 +12,7 @@ from app.schemas.product import (
     ProductUpdate,
 )
 from app.routers.auth import require_admin, require_any_permission, require_permission, require_staff
-from app.services.backup_restore_service import protect_or_archive_delete
+from app.services.backup_restore_service import is_auto_reload_enabled, protect_or_archive_delete
 from app.services.google_sheets_service import schedule_auto_sync_in_background
 from app.services.realtime import realtime_hub
 from app.services.telegram_security_service import send_security_alert
@@ -65,7 +66,14 @@ def create_product(
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Admin / Cashier creates a new product."""
-    product = Product(**product_in.model_dump())
+    payload = product_in.model_dump()
+    if payload.get("barcode") is not None:
+        payload["barcode"] = payload["barcode"].strip() or None
+    if payload.get("barcode"):
+        dup = db.query(Product).filter(Product.barcode == payload["barcode"]).first()
+        if dup:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Barcode already exists")
+    product = Product(**payload)
     db.add(product)
     db.commit()
     db.refresh(product)
@@ -84,7 +92,18 @@ def update_product(
     product = db.query(Product).filter(Product.id == product_id).first()
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
-    for key, value in product_in.model_dump(exclude_unset=True).items():
+    updates = product_in.model_dump(exclude_unset=True)
+    if "barcode" in updates:
+        updates["barcode"] = (updates["barcode"] or "").strip() or None
+        if updates["barcode"]:
+            dup = (
+                db.query(Product)
+                .filter(Product.barcode == updates["barcode"], Product.id != product_id)
+                .first()
+            )
+            if dup:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Barcode already exists")
+    for key, value in updates.items():
         setattr(product, key, value)
     db.commit()
     db.refresh(product)
@@ -103,6 +122,13 @@ def delete_product(
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
     deleted_name = product.name
+    if not is_auto_reload_enabled(db):
+        has_orders = db.query(OrderItem.id).filter(OrderItem.product_id == product_id).first()
+        if has_orders:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot delete product that already has historical orders. Set stock to 0 instead.",
+            )
     auto_reloaded = protect_or_archive_delete(db, "product", product, current_user.email)
     if auto_reloaded:
         return None

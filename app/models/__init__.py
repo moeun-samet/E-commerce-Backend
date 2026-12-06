@@ -7,6 +7,7 @@ from app.models.activity_log import LoginActivityLog
 from app.models.storage_setting import StorageSetting
 from app.models.security_setting import SecuritySetting
 from app.models.deleted_backup import DeletedBackup
+from app.models.discount_card import DiscountCard
 
 __all__ = [
     "User",
@@ -21,5 +22,6 @@ __all__ = [
     "LoginActivityLog",
     "StorageSetting",
     "SecuritySetting",
-    "DeletedBackup"
+    "DeletedBackup",
+    "DiscountCard",
 ]

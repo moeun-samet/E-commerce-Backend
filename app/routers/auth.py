@@ -55,8 +55,9 @@ def get_current_user(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     if not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
-    token_tv = payload.get("tv", 1) if isinstance(payload, dict) else 1
-    if int(token_tv) != int(user.token_version or 1):
+    raw_tv = payload.get("tv", 1) if isinstance(payload, dict) else 1
+    token_tv = 1 if raw_tv is None else int(raw_tv)
+    if token_tv != int(user.token_version or 1):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session expired or revoked. Please log in again.",
@@ -70,11 +71,13 @@ DEFAULT_ROLE_PERMISSIONS = {
         "pos",
         "kds",
         "dispatcher",
+        "riders",
         "products",
         "categories",
         "branches",
         "customers",
         "reports",
+        "analytics",
     },
     UserRole.DRIVER.value: set(),
     UserRole.CUSTOMER.value: set(),
@@ -108,7 +111,16 @@ def user_has_permission(user: User, *required_keys: str) -> bool:
         return True
     custom_perms = _parse_user_permissions(getattr(user, "permissions", None))
     effective = custom_perms if custom_perms is not None else DEFAULT_ROLE_PERMISSIONS.get(user.role, set())
-    return any(key in effective for key in required_keys)
+    expanded = set(effective)
+    if "reports" in expanded:
+        expanded.add("analytics")
+    if "analytics" in expanded:
+        expanded.add("reports")
+    if "dispatcher" in expanded:
+        expanded.add("riders")
+    if "riders" in expanded:
+        expanded.add("dispatcher")
+    return any(key in expanded for key in required_keys)
 
 
 def require_permission(tab_key: str):
@@ -472,6 +484,7 @@ def update_profile(
     if profile_in.avatar_url is not None:
         current_user.avatar_url = profile_in.avatar_url
     
+    new_access_token = None
     if profile_in.new_password:
         if current_user.hashed_password:
             if not profile_in.current_password or not verify_password(profile_in.current_password, current_user.hashed_password):
@@ -481,10 +494,16 @@ def update_profile(
                 )
         current_user.hashed_password = get_password_hash(profile_in.new_password)
         current_user.token_version = (current_user.token_version or 1) + 1
+        new_access_token = create_access_token(
+            subject=current_user.id,
+            token_version=current_user.token_version,
+        )
     
     db.commit()
     db.refresh(current_user)
-    return UserResponse.from_orm(current_user)
+    resp = UserResponse.model_validate(current_user)
+    resp.new_access_token = new_access_token
+    return resp
 
 @router.get("/users", response_model=list[UserResponse])
 def list_users(
@@ -570,8 +589,11 @@ def update_user(
     if request.avatar_url is not None:
         target_user.avatar_url = request.avatar_url
     if request.permissions is not None:
+        new_perms = _parse_user_permissions(request.permissions)
+        old_perms = _parse_user_permissions(target_user.permissions)
+        if new_perms != old_perms:
+            revoke_sessions = True
         target_user.permissions = json.dumps(request.permissions)
-        revoke_sessions = True
     if request.password:
         target_user.hashed_password = get_password_hash(request.password)
         revoke_sessions = True

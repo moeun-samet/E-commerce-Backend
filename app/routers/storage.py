@@ -106,6 +106,8 @@ def update_storage_settings(
             db.commit()
             db.refresh(setting)
         except Exception as exc:
+            db.rollback()
+            setting = get_or_create_storage_setting(db)
             setting.last_sync_status = "error"
             setting.last_sync_error = str(exc)[:500]
             db.commit()
@@ -148,6 +150,8 @@ def sync_storage_now(
         db.refresh(setting)
         return {**_serialize_setting(setting), "sync_counts": counts}
     except Exception as exc:
+        db.rollback()
+        setting = get_or_create_storage_setting(db)
         setting.last_sync_status = "error"
         setting.last_sync_error = str(exc)[:500]
         db.commit()
@@ -184,6 +188,8 @@ def pull_from_google_sheet(
         db.refresh(setting)
         return {**_serialize_setting(setting), "pull_counts": counts}
     except Exception as exc:
+        db.rollback()
+        setting = get_or_create_storage_setting(db)
         setting.last_sync_status = "error"
         setting.last_sync_error = str(exc)[:500]
         db.commit()

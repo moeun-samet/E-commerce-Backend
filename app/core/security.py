@@ -4,9 +4,14 @@ from jose import jwt, JWTError
 import bcrypt
 from app.core.config import settings
 
+def _truncate_bcrypt_bytes(password: str) -> bytes:
+    """Truncate password to bcrypt's 72-byte UTF-8 limit safely."""
+    return password.encode("utf-8")[:72]
+
+
 def get_password_hash(password: str) -> str:
     """Generate bcrypt hash for password."""
-    pwd_bytes = password[:72].encode("utf-8")
+    pwd_bytes = _truncate_bcrypt_bytes(password)
     salt = bcrypt.gensalt()
     return bcrypt.hashpw(pwd_bytes, salt).decode("utf-8")
 
@@ -14,7 +19,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     """Verify plain password against hashed password."""
     if not hashed_password:
         return False
-    pwd_bytes = plain_password[:72].encode("utf-8")
+    pwd_bytes = _truncate_bcrypt_bytes(plain_password)
     return bcrypt.checkpw(pwd_bytes, hashed_password.encode("utf-8"))
 
 def create_access_token(

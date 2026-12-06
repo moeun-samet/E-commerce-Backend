@@ -25,6 +25,7 @@ from app.routers.auth import (
     require_any_permission,
     require_permission,
     require_staff,
+    user_has_permission,
 )
 from app.services.email_service import send_order_confirmation_email
 from app.services.realtime import realtime_hub
@@ -80,7 +81,9 @@ async def _authenticate_websocket(websocket: WebSocket) -> User | None:
     await websocket.accept()
     try:
         message = await asyncio.wait_for(websocket.receive_json(), timeout=10)
-    except (asyncio.TimeoutError, ValueError, WebSocketDisconnect):
+    except WebSocketDisconnect:
+        return None
+    except (asyncio.TimeoutError, ValueError, KeyError, TypeError):
         await websocket.close(code=1008)
         return None
 
@@ -97,8 +100,9 @@ async def _authenticate_websocket(websocket: WebSocket) -> User | None:
 
     with SessionLocal() as db:
         user = db.query(User).filter(User.id == user_id).first()
-        token_tv = payload.get("tv", 1) if isinstance(payload, dict) else 1
-        if not user or not user.is_active or int(token_tv) != int(user.token_version or 1):
+        raw_tv = payload.get("tv", 1) if isinstance(payload, dict) else 1
+        token_tv = 1 if raw_tv is None else int(raw_tv)
+        if not user or not user.is_active or token_tv != int(user.token_version or 1):
             await websocket.close(code=1008)
             return None
         return user
@@ -106,9 +110,10 @@ async def _authenticate_websocket(websocket: WebSocket) -> User | None:
 
 async def _serve_events(websocket: WebSocket, topic: str) -> None:
     queue = await realtime_hub.subscribe(topic)
-    await websocket.send_json({"type": "connected"})
-    sender = asyncio.create_task(realtime_hub.send_events(websocket, queue))
+    sender = None
     try:
+        await websocket.send_json({"type": "connected"})
+        sender = asyncio.create_task(realtime_hub.send_events(websocket, queue))
         while True:
             message = await websocket.receive_text()
             if message == "ping":
@@ -116,8 +121,9 @@ async def _serve_events(websocket: WebSocket, topic: str) -> None:
     except WebSocketDisconnect:
         pass
     finally:
-        sender.cancel()
-        await asyncio.gather(sender, return_exceptions=True)
+        if sender is not None:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
         realtime_hub.unsubscribe(topic, queue)
 
 
@@ -126,7 +132,7 @@ async def admin_order_events(websocket: WebSocket):
     user = await _authenticate_websocket(websocket)
     if not user:
         return
-    if user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value]:
+    if not user_has_permission(user, "dispatcher", "pos", "kds"):
         await websocket.close(code=1008)
         return
     await _serve_events(websocket, "orders")
@@ -206,8 +212,10 @@ def create_order(
             )
         )
 
+    subtotal = round(subtotal, 2)
+
     changed_stock: dict[int, int] = {}
-    for product_id, quantity in quantities.items():
+    for product_id, quantity in sorted(quantities.items()):
         product = products_by_id[product_id]
         if product.stock is None:
             continue
@@ -239,6 +247,7 @@ def create_order(
                 func.upper(DiscountCard.code) == promo_code,
                 DiscountCard.is_used == False,  # noqa: E712
             )
+            .with_for_update()
             .first()
         )
         if candidate is None:
@@ -259,14 +268,16 @@ def create_order(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"ការកុម្ម៉ង់ត្រូវមានយ៉ាងតិច ${candidate.min_order_amount:.2f} ដើម្បីប្រើកាតនេះ។",
             )
-        applied_card = candidate
         if candidate.discount_type == "FREE_SHIPPING":
             if order_in.order_type == "DELIVERY":
                 delivery_fee = 0.0
+                applied_card = candidate
         elif candidate.discount_type == "PERCENT":
             discount = round(subtotal * (candidate.discount_value / 100.0), 2)
+            applied_card = candidate
         elif candidate.discount_type == "FIXED":
             discount = round(min(subtotal, candidate.discount_value), 2)
+            applied_card = candidate
 
     total_amount = round(max(0.0, subtotal + delivery_fee - discount), 2)
 
@@ -290,14 +301,15 @@ def create_order(
     )
 
     db.add(new_order)
-    db.commit()
-    db.refresh(new_order)
     if applied_card is not None:
+        db.flush()
         applied_card.is_used = True
         applied_card.used_order_id = new_order.id
-        db.commit()
-    total_user_orders = db.query(Order).filter(Order.user_id == current_user.id).count()
-    grant_order_reward_card(db, current_user.id, total_user_orders)
+    db.commit()
+    db.refresh(new_order)
+    if current_user.role == UserRole.CUSTOMER.value:
+        total_user_orders = db.query(Order).filter(Order.user_id == current_user.id).count()
+        grant_order_reward_card(db, current_user.id, total_user_orders)
     background_tasks.add_task(
         send_order_confirmation_email,
         current_user.email,
@@ -366,6 +378,7 @@ def get_delivery_tracking(
         driver_phone=order.driver_phone,
         driver_avatar=order.driver_avatar,
         driver_plate_number=order.driver_plate_number,
+        driver_accept_status=order.driver_accept_status,
         driver_latitude=order.driver_latitude,
         driver_longitude=order.driver_longitude,
         driver_location_updated_at=order.driver_location_updated_at,
@@ -376,7 +389,7 @@ def get_delivery_tracking(
 
 @router.get("/drivers", response_model=List[DriverAssignmentOption])
 def get_active_drivers(
-    current_user: User = Depends(require_permission("dispatcher")),
+    current_user: User = Depends(require_any_permission("dispatcher", "riders")),
     db: Session = Depends(get_db),
 ):
     """Return active driver accounts for staff dispatch."""
@@ -533,6 +546,10 @@ def driver_decline_order(
 
     order.driver_accept_status = "DECLINED"
     order.driver_user_id = None
+    order.driver_name = None
+    order.driver_phone = None
+    order.driver_avatar = None
+    order.driver_plate_number = None
     order.driver_latitude = None
     order.driver_longitude = None
     order.driver_location_updated_at = None
@@ -562,9 +579,12 @@ def update_order_status(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
 
     previous_status = order.status
+    allowed_next = set(ALLOWED_STATUS_TRANSITIONS.get(previous_status, set()))
+    if previous_status == OrderStatus.PREPARING.value and order.order_type != "DELIVERY":
+        allowed_next.add(OrderStatus.DELIVERED.value)
     if (
         status_update.status != previous_status
-        and status_update.status not in ALLOWED_STATUS_TRANSITIONS.get(previous_status, set())
+        and status_update.status not in allowed_next
     ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -592,6 +612,7 @@ def update_order_status(
             order.driver_latitude = None
             order.driver_longitude = None
             order.driver_location_updated_at = None
+            order.driver_plate_number = None
         order.driver_user_id = driver.id
         order.driver_accept_status = "PENDING"
         order.driver_name = driver.full_name or driver.email

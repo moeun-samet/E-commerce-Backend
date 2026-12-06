@@ -102,7 +102,7 @@ def _style_worksheet(spreadsheet, ws, headers: List[str], total_rows: int) -> No
     sheet_id = ws.id
     num_cols = len(headers)
     has_images = "Image" in headers
-    data_row_height = 72 if has_images else 32
+    data_row_height = 84 if has_images else 32
 
     requests_payload: List[Dict[str, Any]] = [
         {
@@ -292,7 +292,7 @@ def _style_worksheet(spreadsheet, ws, headers: List[str], total_rows: int) -> No
                         "startIndex": img_col,
                         "endIndex": img_col + 1,
                     },
-                    "properties": {"pixelSize": 100},
+                    "properties": {"pixelSize": 108},
                     "fields": "pixelSize",
                 }
             }
@@ -308,8 +308,15 @@ def _style_worksheet(spreadsheet, ws, headers: List[str], total_rows: int) -> No
                             "startColumnIndex": img_col,
                             "endColumnIndex": img_col + 1,
                         },
-                        "cell": {"userEnteredFormat": {"horizontalAlignment": "CENTER"}},
-                        "fields": "userEnteredFormat.horizontalAlignment",
+                        "cell": {
+                            "userEnteredFormat": {
+                                "horizontalAlignment": "CENTER",
+                                "verticalAlignment": "MIDDLE",
+                                "backgroundColor": {"red": 0.945, "green": 0.961, "blue": 0.976},
+                                "padding": {"top": 6, "bottom": 6, "left": 8, "right": 8},
+                            }
+                        },
+                        "fields": "userEnteredFormat(horizontalAlignment,verticalAlignment,backgroundColor,padding)",
                     }
                 }
             )
@@ -405,7 +412,7 @@ def sync_all_data_to_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
     for p in products:
         img_url = (p.image_url or "").strip()
         img_formula = (
-            f'=IMAGE("{img_url.replace(chr(34), "")}")'
+            f'=IMAGE("{img_url.replace(chr(34), "")}", 1)'
             if img_url.startswith(("http://", "https://"))
             else ""
         )
@@ -434,7 +441,7 @@ def sync_all_data_to_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
     for c in categories:
         cat_img = (c.image_url or "").strip()
         cat_formula = (
-            f'=IMAGE("{cat_img.replace(chr(34), "")}")'
+            f'=IMAGE("{cat_img.replace(chr(34), "")}", 1)'
             if cat_img.startswith(("http://", "https://"))
             else ""
         )

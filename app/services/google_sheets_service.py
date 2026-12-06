@@ -84,15 +84,25 @@ def _get_gspread_client():
     return gspread.authorize(creds)
 
 
+def _extract_image_url(raw_val: Any) -> Optional[str]:
+    text = str(raw_val or "").strip()
+    if not text:
+        return None
+    m = re.match(r'^=IMAGE\(\s*"([^"]+)"', text, flags=re.IGNORECASE)
+    if m:
+        text = m.group(1).strip()
+    return text if text.startswith(("http://", "https://")) else None
+
+
 def _style_worksheet(spreadsheet, ws, headers: List[str], total_rows: int) -> None:
-    """Apply clean table formatting, frozen header, filters, and image row heights."""
+    """Apply clean table formatting, frozen header, zebra rows, currency format, and image row heights."""
     if total_rows < 1 or not headers:
         return
 
     sheet_id = ws.id
     num_cols = len(headers)
     has_images = "Image" in headers
-    data_row_height = 68 if has_images else 30
+    data_row_height = 72 if has_images else 32
 
     requests_payload: List[Dict[str, Any]] = [
         {
@@ -149,10 +159,10 @@ def _style_worksheet(spreadsheet, ws, headers: List[str], total_rows: int) -> No
                     "startColumnIndex": 0,
                     "endColumnIndex": num_cols,
                 },
-                "top": {"style": "SOLID", "color": {"red": 0.80, "green": 0.84, "blue": 0.88}},
-                "bottom": {"style": "SOLID", "color": {"red": 0.80, "green": 0.84, "blue": 0.88}},
-                "left": {"style": "SOLID", "color": {"red": 0.80, "green": 0.84, "blue": 0.88}},
-                "right": {"style": "SOLID", "color": {"red": 0.80, "green": 0.84, "blue": 0.88}},
+                "top": {"style": "SOLID", "color": {"red": 0.78, "green": 0.82, "blue": 0.87}},
+                "bottom": {"style": "SOLID", "color": {"red": 0.78, "green": 0.82, "blue": 0.87}},
+                "left": {"style": "SOLID", "color": {"red": 0.78, "green": 0.82, "blue": 0.87}},
+                "right": {"style": "SOLID", "color": {"red": 0.78, "green": 0.82, "blue": 0.87}},
                 "innerHorizontal": {"style": "SOLID", "color": {"red": 0.89, "green": 0.91, "blue": 0.94}},
                 "innerVertical": {"style": "SOLID", "color": {"red": 0.89, "green": 0.91, "blue": 0.94}},
             }
@@ -164,19 +174,6 @@ def _style_worksheet(spreadsheet, ws, headers: List[str], total_rows: int) -> No
                     "dimension": "COLUMNS",
                     "startIndex": 0,
                     "endIndex": num_cols,
-                }
-            }
-        },
-        {
-            "setBasicFilter": {
-                "filter": {
-                    "range": {
-                        "sheetId": sheet_id,
-                        "startRowIndex": 0,
-                        "endRowIndex": total_rows,
-                        "startColumnIndex": 0,
-                        "endColumnIndex": num_cols,
-                    }
                 }
             }
         },
@@ -195,15 +192,37 @@ def _style_worksheet(spreadsheet, ws, headers: List[str], total_rows: int) -> No
                     },
                     "cell": {
                         "userEnteredFormat": {
+                            "backgroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0},
                             "verticalAlignment": "MIDDLE",
-                            "wrapStrategy": "CLIP",
+                            "wrapStrategy": "WRAP",
                             "textFormat": {"fontSize": 10},
                         }
                     },
-                    "fields": "userEnteredFormat(verticalAlignment,wrapStrategy,textFormat.fontSize)",
+                    "fields": "userEnteredFormat(backgroundColor,verticalAlignment,wrapStrategy,textFormat.fontSize)",
                 }
             }
         )
+        # Subtle zebra striping on even data rows
+        for row_idx in range(2, total_rows, 2):
+            requests_payload.append(
+                {
+                    "repeatCell": {
+                        "range": {
+                            "sheetId": sheet_id,
+                            "startRowIndex": row_idx,
+                            "endRowIndex": row_idx + 1,
+                            "startColumnIndex": 0,
+                            "endColumnIndex": num_cols,
+                        },
+                        "cell": {
+                            "userEnteredFormat": {
+                                "backgroundColor": {"red": 0.973, "green": 0.980, "blue": 0.988},
+                            }
+                        },
+                        "fields": "userEnteredFormat.backgroundColor",
+                    }
+                }
+            )
         requests_payload.append(
             {
                 "updateDimensionProperties": {
@@ -219,22 +238,48 @@ def _style_worksheet(spreadsheet, ws, headers: List[str], total_rows: int) -> No
             }
         )
 
-    if "Image URL" in headers:
-        url_col = headers.index("Image URL")
-        requests_payload.append(
-            {
-                "updateDimensionProperties": {
-                    "range": {
-                        "sheetId": sheet_id,
-                        "dimension": "COLUMNS",
-                        "startIndex": url_col,
-                        "endIndex": url_col + 1,
-                    },
-                    "properties": {"pixelSize": 220},
-                    "fields": "pixelSize",
-                }
-            }
-        )
+        for center_col_name in ("ID", "Stock", "In Stock", "Active", "Success"):
+            if center_col_name in headers:
+                c_idx = headers.index(center_col_name)
+                requests_payload.append(
+                    {
+                        "repeatCell": {
+                            "range": {
+                                "sheetId": sheet_id,
+                                "startRowIndex": 1,
+                                "endRowIndex": total_rows,
+                                "startColumnIndex": c_idx,
+                                "endColumnIndex": c_idx + 1,
+                            },
+                            "cell": {"userEnteredFormat": {"horizontalAlignment": "CENTER"}},
+                            "fields": "userEnteredFormat.horizontalAlignment",
+                        }
+                    }
+                )
+
+        for money_col_name in ("Price", "Cost", "Total ($)"):
+            if money_col_name in headers:
+                m_idx = headers.index(money_col_name)
+                requests_payload.append(
+                    {
+                        "repeatCell": {
+                            "range": {
+                                "sheetId": sheet_id,
+                                "startRowIndex": 1,
+                                "endRowIndex": total_rows,
+                                "startColumnIndex": m_idx,
+                                "endColumnIndex": m_idx + 1,
+                            },
+                            "cell": {
+                                "userEnteredFormat": {
+                                    "numberFormat": {"type": "CURRENCY", "pattern": "$#,##0.00"},
+                                    "horizontalAlignment": "RIGHT",
+                                }
+                            },
+                            "fields": "userEnteredFormat(numberFormat,horizontalAlignment)",
+                        }
+                    }
+                )
 
     if has_images:
         img_col = headers.index("Image")
@@ -247,7 +292,7 @@ def _style_worksheet(spreadsheet, ws, headers: List[str], total_rows: int) -> No
                         "startIndex": img_col,
                         "endIndex": img_col + 1,
                     },
-                    "properties": {"pixelSize": 96},
+                    "properties": {"pixelSize": 100},
                     "fields": "pixelSize",
                 }
             }
@@ -271,6 +316,29 @@ def _style_worksheet(spreadsheet, ws, headers: List[str], total_rows: int) -> No
 
     try:
         spreadsheet.batch_update({"requests": requests_payload})
+    except Exception:
+        pass
+
+    try:
+        spreadsheet.batch_update(
+            {
+                "requests": [
+                    {
+                        "setBasicFilter": {
+                            "filter": {
+                                "range": {
+                                    "sheetId": sheet_id,
+                                    "startRowIndex": 0,
+                                    "endRowIndex": total_rows,
+                                    "startColumnIndex": 0,
+                                    "endColumnIndex": num_cols,
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        )
     except Exception:
         pass
 
@@ -351,14 +419,13 @@ def sync_all_data_to_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
                 int(p.stock or 0),
                 p.barcode or "",
                 "Yes" if (p.stock or 0) > 0 else "No",
-                img_url,
                 img_formula,
             ]
         )
     _upsert_worksheet(
         spreadsheet,
         "Products",
-        ["ID", "Name", "Category", "Price", "Cost", "Stock", "Barcode", "In Stock", "Image URL", "Image"],
+        ["ID", "Name", "Category", "Price", "Cost", "Stock", "Barcode", "In Stock", "Image"],
         product_rows,
     )
 
@@ -371,11 +438,11 @@ def sync_all_data_to_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
             if cat_img.startswith(("http://", "https://"))
             else ""
         )
-        category_rows.append([c.id, c.name, c.description or "", cat_img, cat_formula])
+        category_rows.append([c.id, c.name, c.description or "", cat_formula])
     _upsert_worksheet(
         spreadsheet,
         "Categories",
-        ["ID", "Name", "Description", "Image URL", "Image"],
+        ["ID", "Name", "Description", "Image"],
         category_rows,
     )
 
@@ -519,14 +586,13 @@ def pull_catalog_from_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
     updated_categories = 0
     try:
         cat_ws = spreadsheet.worksheet("Categories")
-        for row in cat_ws.get_all_records():
+        for row in cat_ws.get_all_records(value_render_option="FORMULA"):
             name = str(row.get("Name") or "").strip()
             if not name:
                 continue
             existing = db.query(Category).filter(Category.name == name).first()
             desc = str(row.get("Description") or "").strip() or None
-            raw_cat_img = str(row.get("Image URL") or "").strip()
-            cat_image_url = raw_cat_img if raw_cat_img.startswith(("http://", "https://")) else None
+            cat_image_url = _extract_image_url(row.get("Image") or row.get("Image URL"))
             if existing:
                 existing.description = desc
                 if cat_image_url:
@@ -563,7 +629,7 @@ def pull_catalog_from_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
     updated_products = 0
     try:
         prod_ws = spreadsheet.worksheet("Products")
-        for row in prod_ws.get_all_records():
+        for row in prod_ws.get_all_records(value_render_option="FORMULA"):
             name = str(row.get("Name") or "").strip()
             if not name:
                 continue
@@ -591,8 +657,7 @@ def pull_catalog_from_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
                 stock = 0
             category = str(row.get("Category") or "General").strip() or "General"
             barcode = str(row.get("Barcode") or "").strip() or None
-            raw_prod_img = str(row.get("Image URL") or "").strip()
-            image_url = raw_prod_img if raw_prod_img.startswith(("http://", "https://")) else None
+            image_url = _extract_image_url(row.get("Image") or row.get("Image URL"))
             if existing:
                 existing.name = name
                 existing.category = category

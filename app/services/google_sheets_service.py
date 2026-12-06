@@ -137,33 +137,50 @@ def sync_all_data_to_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
     )
 
     products = db.query(Product).order_by(Product.id.asc()).all()
-    product_rows = [
-        [
-            p.id,
-            p.name,
-            p.category or "",
-            float(p.price or 0),
-            float(p.cost_price or 0),
-            int(p.stock or 0),
-            p.barcode or "",
-            "Yes" if (p.stock or 0) > 0 else "No",
-            p.image_url or "",
-        ]
-        for p in products
-    ]
+    product_rows = []
+    for p in products:
+        img_url = (p.image_url or "").strip()
+        img_formula = (
+            f'=IMAGE("{img_url.replace(chr(34), "")}")'
+            if img_url.startswith(("http://", "https://"))
+            else ""
+        )
+        product_rows.append(
+            [
+                p.id,
+                p.name,
+                p.category or "",
+                float(p.price or 0),
+                float(p.cost_price or 0),
+                int(p.stock or 0),
+                p.barcode or "",
+                "Yes" if (p.stock or 0) > 0 else "No",
+                img_url,
+                img_formula,
+            ]
+        )
     _upsert_worksheet(
         spreadsheet,
         "Products",
-        ["ID", "Name", "Category", "Price", "Cost", "Stock", "Barcode", "In Stock", "Image URL"],
+        ["ID", "Name", "Category", "Price", "Cost", "Stock", "Barcode", "In Stock", "Image URL", "Image"],
         product_rows,
     )
 
     categories = db.query(Category).order_by(Category.id.asc()).all()
+    category_rows = []
+    for c in categories:
+        cat_img = (c.image_url or "").strip()
+        cat_formula = (
+            f'=IMAGE("{cat_img.replace(chr(34), "")}")'
+            if cat_img.startswith(("http://", "https://"))
+            else ""
+        )
+        category_rows.append([c.id, c.name, c.description or "", cat_img, cat_formula])
     _upsert_worksheet(
         spreadsheet,
         "Categories",
-        ["ID", "Name", "Description", "Image URL"],
-        [[c.id, c.name, c.description or "", c.image_url or ""] for c in categories],
+        ["ID", "Name", "Description", "Image URL", "Image"],
+        category_rows,
     )
 
     branches = db.query(Branch).order_by(Branch.id.asc()).all()

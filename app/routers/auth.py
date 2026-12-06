@@ -255,7 +255,7 @@ def login_with_google(request: GoogleLoginRequest, http_request: Request, db: Se
         db.commit()
         db.refresh(user)
         
-    _record_login_activity(db, http_request, email_clean, user, "password", "success")
+    _record_login_activity(db, http_request, email, user, "google", "success")
     access_token = create_access_token(subject=user.id)
     return AuthResponse(
         access_token=access_token,

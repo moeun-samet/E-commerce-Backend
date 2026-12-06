@@ -4,6 +4,7 @@ from app.models.order import Order, OrderItem, OrderStatus, OrderType
 from app.models.category import Category
 from app.models.branch import Branch
 from app.models.activity_log import LoginActivityLog
+from app.models.storage_setting import StorageSetting
 
 __all__ = [
     "User",
@@ -15,5 +16,6 @@ __all__ = [
     "OrderType",
     "Category",
     "Branch",
-    "LoginActivityLog"
+    "LoginActivityLog",
+    "StorageSetting"
 ]

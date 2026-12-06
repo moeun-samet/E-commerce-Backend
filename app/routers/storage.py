@@ -1,0 +1,147 @@
+from datetime import datetime, timezone
+from typing import Literal, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.models.user import User, UserRole
+from app.routers.auth import get_current_user
+from app.services.google_sheets_service import (
+    extract_google_sheet_id,
+    get_bot_email,
+    get_or_create_storage_setting,
+    is_google_credentials_configured,
+    sync_all_data_to_sheet,
+)
+
+router = APIRouter(prefix="/storage-settings", tags=["Storage Settings"])
+
+
+class StorageSettingsUpdateRequest(BaseModel):
+    storage_provider: Literal["neon", "google_sheets"] = "neon"
+    google_sheet_url: Optional[str] = None
+    auto_sync_sheets: bool = True
+
+
+def _serialize_setting(setting) -> dict:
+    return {
+        "storage_provider": setting.storage_provider,
+        "google_sheet_url": setting.google_sheet_url or "",
+        "google_sheet_id": setting.google_sheet_id or "",
+        "auto_sync_sheets": bool(setting.auto_sync_sheets),
+        "bot_email": get_bot_email(),
+        "credentials_configured": is_google_credentials_configured(),
+        "last_synced_at": setting.last_synced_at.isoformat() if setting.last_synced_at else None,
+        "last_sync_status": setting.last_sync_status,
+        "last_sync_error": setting.last_sync_error,
+    }
+
+
+def _require_admin(current_user: User) -> None:
+    if current_user.role != UserRole.ADMIN.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin permission required",
+        )
+
+
+@router.get("")
+def get_storage_settings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_admin(current_user)
+    setting = get_or_create_storage_setting(db)
+    return _serialize_setting(setting)
+
+
+@router.put("")
+def update_storage_settings(
+    payload: StorageSettingsUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_admin(current_user)
+    setting = get_or_create_storage_setting(db)
+
+    raw_url = (payload.google_sheet_url or "").strip()
+    sheet_id = extract_google_sheet_id(raw_url) if raw_url else None
+    if raw_url and not sheet_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid Google Sheet Link or ID.",
+        )
+    if payload.storage_provider == "google_sheets" and not sheet_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please provide a valid Google Sheet Link or ID before switching to Google Sheets.",
+        )
+
+    setting.storage_provider = payload.storage_provider
+    setting.google_sheet_url = raw_url or None
+    setting.google_sheet_id = sheet_id
+    setting.auto_sync_sheets = payload.auto_sync_sheets
+    db.commit()
+    db.refresh(setting)
+
+    sync_counts = None
+    if sheet_id and is_google_credentials_configured():
+        try:
+            sync_counts = sync_all_data_to_sheet(db, sheet_id)
+            setting.last_synced_at = datetime.now(timezone.utc)
+            setting.last_sync_status = "success"
+            setting.last_sync_error = None
+            db.commit()
+            db.refresh(setting)
+        except Exception as exc:
+            setting.last_sync_status = "error"
+            setting.last_sync_error = str(exc)[:500]
+            db.commit()
+            db.refresh(setting)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Saved settings, but Google Sheet sync failed: {exc}",
+            )
+
+    response = _serialize_setting(setting)
+    if sync_counts is not None:
+        response["sync_counts"] = sync_counts
+    return response
+
+
+@router.post("/sync")
+def sync_storage_now(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_admin(current_user)
+    setting = get_or_create_storage_setting(db)
+    if not setting.google_sheet_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No Google Sheet is connected yet.",
+        )
+    if not is_google_credentials_configured():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="GOOGLE_SERVICE_ACCOUNT_JSON is not configured on the backend server.",
+        )
+
+    try:
+        counts = sync_all_data_to_sheet(db, setting.google_sheet_id)
+        setting.last_synced_at = datetime.now(timezone.utc)
+        setting.last_sync_status = "success"
+        setting.last_sync_error = None
+        db.commit()
+        db.refresh(setting)
+        return {**_serialize_setting(setting), "sync_counts": counts}
+    except Exception as exc:
+        setting.last_sync_status = "error"
+        setting.last_sync_error = str(exc)[:500]
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to sync to Google Sheets: {exc}",
+        )

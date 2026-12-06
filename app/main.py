@@ -22,9 +22,16 @@ from app.services.telegram_security_service import send_security_alert
 Base.metadata.create_all(bind=engine)
 
 with engine.begin() as conn:
-    cols = {col["name"] for col in inspect(conn).get_columns("users")}
-    if "permissions" not in cols:
+    user_cols = {col["name"] for col in inspect(conn).get_columns("users")}
+    if "permissions" not in user_cols:
         conn.execute(text("ALTER TABLE users ADD COLUMN permissions TEXT"))
+    sec_cols = {col["name"] for col in inspect(conn).get_columns("security_settings")}
+    if "auto_reload_deleted_data" not in sec_cols:
+        conn.execute(
+            text(
+                "ALTER TABLE security_settings ADD COLUMN auto_reload_deleted_data BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+        )
 
 with SessionLocal() as db:
     migrate_and_seed(db)

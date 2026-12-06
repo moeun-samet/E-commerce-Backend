@@ -6,6 +6,8 @@ from app.models.branch import Branch
 from app.schemas.branch import BranchCreate, BranchUpdate, BranchResponse
 from app.routers.auth import get_current_user
 from app.models.user import User, UserRole
+from app.services.backup_restore_service import protect_or_archive_delete
+from app.services.telegram_security_service import send_security_alert
 
 router = APIRouter(prefix="/branches", tags=["Branches"])
 
@@ -89,6 +91,15 @@ def delete_branch(
     if not branch:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Branch not found")
     
+    branch_name = branch.name
+    auto_reloaded = protect_or_archive_delete(db, "branch", branch, current_user.email)
+    if auto_reloaded:
+        return None
+
     db.delete(branch)
     db.commit()
+    send_security_alert(
+        "🗑️ Branch Deleted",
+        {"Branch": f"#{branch_id} {branch_name}", "Deleted By": current_user.email},
+    )
     return None

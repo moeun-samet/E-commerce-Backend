@@ -6,6 +6,8 @@ from app.models.category import Category
 from app.schemas.category import CategoryCreate, CategoryUpdate, CategoryResponse
 from app.routers.auth import get_current_user
 from app.models.user import User, UserRole
+from app.services.backup_restore_service import protect_or_archive_delete
+from app.services.telegram_security_service import send_security_alert
 
 router = APIRouter(prefix="/categories", tags=["Categories"])
 
@@ -89,6 +91,15 @@ def delete_category(
     if not category:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found")
     
+    cat_name = category.name
+    auto_reloaded = protect_or_archive_delete(db, "category", category, current_user.email)
+    if auto_reloaded:
+        return None
+
     db.delete(category)
     db.commit()
+    send_security_alert(
+        "🗑️ Category Deleted",
+        {"Category": f"#{category_id} {cat_name}", "Deleted By": current_user.email},
+    )
     return None

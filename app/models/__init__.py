@@ -6,6 +6,7 @@ from app.models.branch import Branch
 from app.models.activity_log import LoginActivityLog
 from app.models.storage_setting import StorageSetting
 from app.models.security_setting import SecuritySetting
+from app.models.deleted_backup import DeletedBackup
 
 __all__ = [
     "User",
@@ -19,5 +20,6 @@ __all__ = [
     "Branch",
     "LoginActivityLog",
     "StorageSetting",
-    "SecuritySetting"
+    "SecuritySetting",
+    "DeletedBackup"
 ]

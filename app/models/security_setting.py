@@ -10,6 +10,7 @@ class SecuritySetting(Base):
     telegram_bot_token = Column(Text, nullable=True)
     telegram_chat_id = Column(String, nullable=True)
     alerts_enabled = Column(Boolean, default=True, nullable=False)
+    auto_reload_deleted_data = Column(Boolean, default=False, nullable=False)
     updated_at = Column(
         DateTime,
         default=lambda: datetime.now(timezone.utc),

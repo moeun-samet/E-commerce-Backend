@@ -280,3 +280,99 @@ def schedule_auto_sync_in_background() -> None:
             trigger_auto_sync_if_enabled(bg_db)
 
     threading.Thread(target=_runner, daemon=True).start()
+
+
+def pull_catalog_from_sheet(db: Session, sheet_id: str) -> Dict[str, int]:
+    client = _get_gspread_client()
+    spreadsheet = client.open_by_key(sheet_id)
+
+    updated_categories = 0
+    try:
+        cat_ws = spreadsheet.worksheet("Categories")
+        for row in cat_ws.get_all_records():
+            name = str(row.get("Name") or "").strip()
+            if not name:
+                continue
+            existing = db.query(Category).filter(Category.name == name).first()
+            desc = str(row.get("Description") or "").strip() or None
+            if existing:
+                existing.description = desc
+            else:
+                slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or f"cat-{updated_categories + 1}"
+                db.add(Category(name=name, slug=slug, description=desc, is_active=True))
+            updated_categories += 1
+    except Exception:
+        pass
+
+    updated_branches = 0
+    try:
+        branch_ws = spreadsheet.worksheet("Branches")
+        for idx, row in enumerate(branch_ws.get_all_records()):
+            name = str(row.get("Name") or "").strip()
+            if not name:
+                continue
+            existing = db.query(Branch).filter(Branch.name == name).first()
+            address = str(row.get("Address") or "").strip() or "Phnom Penh"
+            phone = str(row.get("Phone") or "").strip() or "000000000"
+            is_active = str(row.get("Active") or "Yes").strip().lower() in {"yes", "true", "1"}
+            if existing:
+                existing.address = address
+                existing.phone = phone
+                existing.is_active = is_active
+            else:
+                code = f"BR-{idx + 1}-{re.sub(r'[^A-Z0-9]', '', name.upper())[:4]}"
+                db.add(Branch(name=name, code=code, address=address, phone=phone, is_active=is_active))
+            updated_branches += 1
+    except Exception:
+        pass
+
+    updated_products = 0
+    try:
+        prod_ws = spreadsheet.worksheet("Products")
+        for row in prod_ws.get_all_records():
+            name = str(row.get("Name") or "").strip()
+            if not name:
+                continue
+            raw_id = row.get("ID")
+            existing = None
+            if raw_id not in (None, ""):
+                try:
+                    existing = db.query(Product).filter(Product.id == int(raw_id)).first()
+                except Exception:
+                    existing = None
+            if not existing:
+                existing = db.query(Product).filter(Product.name == name).first()
+            price = float(row.get("Price") or 0)
+            cost_price = float(row.get("Cost") or 0) or None
+            stock = int(float(row.get("Stock") or 0))
+            category = str(row.get("Category") or "General").strip() or "General"
+            barcode = str(row.get("Barcode") or "").strip() or None
+            if existing:
+                existing.name = name
+                existing.category = category
+                existing.price = price
+                existing.cost_price = cost_price
+                existing.stock = stock
+                if barcode:
+                    existing.barcode = barcode
+            else:
+                db.add(
+                    Product(
+                        name=name,
+                        category=category,
+                        price=price,
+                        cost_price=cost_price,
+                        stock=stock,
+                        barcode=barcode,
+                    )
+                )
+            updated_products += 1
+    except Exception:
+        pass
+
+    db.commit()
+    return {
+        "categories": updated_categories,
+        "branches": updated_branches,
+        "products": updated_products,
+    }

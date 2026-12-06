@@ -10,7 +10,8 @@ from app.routers import (
     uploads_router,
     categories_router,
     branches_router,
-    discount_cards_router
+    discount_cards_router,
+    storage_router
 )
 from app.services.seed_data import migrate_and_seed
 
@@ -58,6 +59,7 @@ app.include_router(uploads_router, prefix=settings.API_V1_STR)
 app.include_router(categories_router, prefix=settings.API_V1_STR)
 app.include_router(branches_router, prefix=settings.API_V1_STR)
 app.include_router(discount_cards_router, prefix=settings.API_V1_STR)
+app.include_router(storage_router, prefix=settings.API_V1_STR)
 
 @app.get("/")
 def root():

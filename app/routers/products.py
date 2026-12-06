@@ -13,6 +13,7 @@ from app.schemas.product import (
 from app.routers.auth import require_admin, require_staff
 from app.services.google_sheets_service import schedule_auto_sync_in_background
 from app.services.realtime import realtime_hub
+from app.services.telegram_security_service import send_security_alert
 
 router = APIRouter(prefix="/products", tags=["Products"])
 
@@ -100,6 +101,7 @@ def delete_product(
     product = db.query(Product).filter(Product.id == product_id).first()
     if not product:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
+    deleted_name = product.name
     db.delete(product)
     db.commit()
     realtime_hub.publish(
@@ -107,6 +109,13 @@ def delete_product(
         {"type": "product.deleted", "data": {"product_id": product_id}},
     )
     schedule_auto_sync_in_background()
+    send_security_alert(
+        "🗑️ Product Deleted",
+        {
+            "Product": f"#{product_id} {deleted_name}",
+            "Deleted By": current_user.email,
+        },
+    )
     realtime_hub.publish(
         "orders",
         {"type": "product.deleted", "data": {"product_id": product_id}},

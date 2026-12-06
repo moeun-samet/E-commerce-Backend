@@ -16,6 +16,7 @@ from app.services.google_sheets_service import (
     pull_catalog_from_sheet,
     sync_all_data_to_sheet,
 )
+from app.services.telegram_security_service import send_security_alert
 
 router = APIRouter(prefix="/storage-settings", tags=["Storage Settings"])
 
@@ -86,6 +87,14 @@ def update_storage_settings(
     setting.auto_sync_sheets = payload.auto_sync_sheets
     db.commit()
     db.refresh(setting)
+    send_security_alert(
+        "🗄️ Storage Database Switched",
+        {
+            "Active DB": setting.storage_provider,
+            "Auto-Sync": str(setting.auto_sync_sheets),
+            "Changed By": current_user.email,
+        },
+    )
 
     sync_counts = None
     if sheet_id and is_google_credentials_configured():

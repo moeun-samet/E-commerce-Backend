@@ -4,7 +4,7 @@ from typing import List, Optional
 from app.core.database import get_db
 from app.models.category import Category
 from app.schemas.category import CategoryCreate, CategoryUpdate, CategoryResponse
-from app.routers.auth import get_current_user
+from app.routers.auth import get_current_user, require_permission
 from app.models.user import User, UserRole
 from app.services.backup_restore_service import protect_or_archive_delete
 from app.services.telegram_security_service import send_security_alert
@@ -36,11 +36,9 @@ def get_category_by_id(category_id: int, db: Session = Depends(get_db)):
 def create_category(
     category_in: CategoryCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("categories"))
 ):
-    """🔒 Protected endpoint: Create a new category (Admin or Cashier)."""
-    if current_user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
+    """🔒 Protected endpoint: Create a new category (Admin or permitted Staff)."""
     
     existing = db.query(Category).filter(
         (Category.name == category_in.name) | (Category.slug == category_in.slug)
@@ -59,11 +57,9 @@ def update_category(
     category_id: int,
     category_in: CategoryUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("categories"))
 ):
-    """🔒 Protected endpoint: Update category (Admin or Cashier)."""
-    if current_user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
+    """🔒 Protected endpoint: Update category (Admin or permitted Staff)."""
     
     category = db.query(Category).filter(Category.id == category_id).first()
     if not category:

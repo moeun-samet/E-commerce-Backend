@@ -1,6 +1,6 @@
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends
 from app.services.cloudinary_service import upload_image_to_cloudinary
-from app.routers.auth import require_staff
+from app.routers.auth import require_permission
 from app.models.user import User
 
 router = APIRouter(prefix="/uploads", tags=["Cloudinary Uploads"])
@@ -11,7 +11,7 @@ MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
 @router.post("/image")
 async def upload_image(
     file: UploadFile = File(...),
-    current_user: User = Depends(require_staff)
+    current_user: User = Depends(require_permission("products"))
 ):
     """
     🔒 Protected: Upload image directly to Cloudinary.

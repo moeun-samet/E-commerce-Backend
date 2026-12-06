@@ -19,9 +19,16 @@ from app.schemas.order import (
     DriverAssignmentOption,
     DriverLocationUpdate,
 )
-from app.routers.auth import decode_access_token, get_current_user, require_staff
+from app.routers.auth import (
+    decode_access_token,
+    get_current_user,
+    require_any_permission,
+    require_permission,
+    require_staff,
+)
 from app.services.email_service import send_order_confirmation_email
 from app.services.realtime import realtime_hub
+from app.services.telegram_security_service import check_rate_limit
 
 router = APIRouter(prefix="/orders", tags=["Orders & Delivery Tracking"])
 
@@ -90,7 +97,8 @@ async def _authenticate_websocket(websocket: WebSocket) -> User | None:
 
     with SessionLocal() as db:
         user = db.query(User).filter(User.id == user_id).first()
-        if not user or not user.is_active:
+        token_tv = payload.get("tv", 1) if isinstance(payload, dict) else 1
+        if not user or not user.is_active or int(token_tv) != int(user.token_version or 1):
             await websocket.close(code=1008)
             return None
         return user
@@ -146,6 +154,12 @@ def create_order(
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Customer places a new delivery order."""
+    retry_secs = check_rate_limit("create_order", f"u:{current_user.id}", max_hits=10, window_seconds=300)
+    if retry_secs:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many orders created. Please wait {retry_secs} seconds.",
+        )
     if (order_in.delivery_latitude is None) != (
         order_in.delivery_longitude is None
     ):
@@ -362,7 +376,7 @@ def get_delivery_tracking(
 
 @router.get("/drivers", response_model=List[DriverAssignmentOption])
 def get_active_drivers(
-    current_user: User = Depends(require_staff),
+    current_user: User = Depends(require_permission("dispatcher")),
     db: Session = Depends(get_db),
 ):
     """Return active driver accounts for staff dispatch."""
@@ -529,7 +543,7 @@ def driver_decline_order(
 
 @router.get("/admin/all", response_model=List[OrderResponse])
 def get_all_orders_admin(
-    current_user: User = Depends(require_staff),
+    current_user: User = Depends(require_any_permission("dispatcher", "pos", "kds")),
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Admin / POS cashier views all orders."""
@@ -539,7 +553,7 @@ def get_all_orders_admin(
 def update_order_status(
     order_id: int,
     status_update: OrderStatusUpdate,
-    current_user: User = Depends(require_staff),
+    current_user: User = Depends(require_any_permission("dispatcher", "pos", "kds")),
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Admin / Dispatcher updates delivery status."""

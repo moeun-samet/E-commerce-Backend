@@ -10,7 +10,7 @@ from app.schemas.product import (
     ProductCreate,
     ProductUpdate,
 )
-from app.routers.auth import require_admin, require_staff
+from app.routers.auth import require_admin, require_any_permission, require_permission, require_staff
 from app.services.backup_restore_service import protect_or_archive_delete
 from app.services.google_sheets_service import schedule_auto_sync_in_background
 from app.services.realtime import realtime_hub
@@ -39,7 +39,7 @@ def get_products(
 
 @router.get("/admin/all", response_model=List[ProductResponse])
 def get_all_products_admin(
-    current_user: User = Depends(require_staff),
+    current_user: User = Depends(require_any_permission("products", "pos")),
     db: Session = Depends(get_db),
 ):
     return db.query(Product).order_by(Product.name.asc()).all()
@@ -61,7 +61,7 @@ def get_product(product_id: int, db: Session = Depends(get_db)):
 @router.post("", response_model=ProductResponse, status_code=status.HTTP_201_CREATED)
 def create_product(
     product_in: ProductCreate, 
-    current_user: User = Depends(require_staff),
+    current_user: User = Depends(require_permission("products")),
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Admin / Cashier creates a new product."""
@@ -77,7 +77,7 @@ def create_product(
 def update_product(
     product_id: int, 
     product_in: ProductUpdate, 
-    current_user: User = Depends(require_staff),
+    current_user: User = Depends(require_permission("products")),
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Admin / Cashier updates an existing product."""

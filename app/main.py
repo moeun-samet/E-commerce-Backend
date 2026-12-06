@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -16,7 +17,10 @@ from app.routers import (
     security_router
 )
 from app.services.seed_data import migrate_and_seed
-from app.services.telegram_security_service import send_security_alert
+from app.services.telegram_security_service import (
+    send_security_alert,
+    send_security_alert_sync,
+)
 
 # Create missing tables before serving requests.
 Base.metadata.create_all(bind=engine)
@@ -36,13 +40,99 @@ with engine.begin() as conn:
 with SessionLocal() as db:
     migrate_and_seed(db)
 
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    send_security_alert(
+        "🟢 Server Woke Up / Online",
+        {
+            "Service": settings.PROJECT_NAME,
+            "Environment": settings.ENVIRONMENT,
+            "Status": "Ready to handle requests",
+        },
+    )
+    try:
+        yield
+    finally:
+        send_security_alert_sync(
+            "😴 Server Going to Sleep / Shutdown",
+            {
+                "Service": settings.PROJECT_NAME,
+                "Environment": settings.ENVIRONMENT,
+                "Status": "Render spin-down or restart",
+            },
+        )
+
+
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
     description="Omni POS and delivery API with authenticated real-time order events.",
     docs_url="/docs",
-    redoc_url="/redoc"
+    redoc_url="/redoc",
+    lifespan=lifespan,
 )
+
+_HONEYPOT_PATHS = (
+    "/.env",
+    "/.git",
+    "/wp-admin",
+    "/wp-login.php",
+    "/phpmyadmin",
+    "/config.php",
+    "/xmlrpc.php",
+    "/admin.php",
+    "/shell.php",
+)
+
+
+def _apply_security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
+
+@app.middleware("http")
+async def security_guard_middleware(request: Request, call_next):
+    path_lower = request.url.path.lower()
+    if any(path_lower.startswith(hp) or hp in path_lower for hp in _HONEYPOT_PATHS):
+        forwarded = request.headers.get("x-forwarded-for")
+        client_ip = (
+            forwarded.split(",")[0].strip()
+            if forwarded
+            else (request.client.host if request.client else "unknown")
+        )
+        send_security_alert(
+            "🕵️ Honeypot Exploit Scanner Detected",
+            {
+                "IP Address": client_ip,
+                "Path Probed": request.url.path,
+                "Method": request.method,
+                "User-Agent": (request.headers.get("user-agent") or "")[:120],
+            },
+        )
+        return _apply_security_headers(
+            JSONResponse(status_code=404, content={"detail": "Not found"})
+        )
+
+    response = await call_next(request)
+    return _apply_security_headers(response)
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    send_security_alert(
+        "💥 Unhandled Server Error (500)",
+        {
+            "Path": request.url.path,
+            "Method": request.method,
+            "Error": f"{type(exc).__name__}: {str(exc)[:200]}",
+        },
+    )
+    return _apply_security_headers(
+        JSONResponse(status_code=500, content={"detail": "Internal server error"})
+    )
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -71,46 +161,6 @@ app.include_router(branches_router, prefix=settings.API_V1_STR)
 app.include_router(discount_cards_router, prefix=settings.API_V1_STR)
 app.include_router(storage_router, prefix=settings.API_V1_STR)
 app.include_router(security_router, prefix=settings.API_V1_STR)
-
-_HONEYPOT_PATHS = (
-    "/.env",
-    "/.git",
-    "/wp-admin",
-    "/wp-login.php",
-    "/phpmyadmin",
-    "/config.php",
-    "/xmlrpc.php",
-    "/admin.php",
-    "/shell.php",
-)
-
-
-@app.middleware("http")
-async def security_guard_middleware(request: Request, call_next):
-    path_lower = request.url.path.lower()
-    if any(path_lower.startswith(hp) or hp in path_lower for hp in _HONEYPOT_PATHS):
-        forwarded = request.headers.get("x-forwarded-for")
-        client_ip = (
-            forwarded.split(",")[0].strip()
-            if forwarded
-            else (request.client.host if request.client else "unknown")
-        )
-        send_security_alert(
-            "🕵️ Honeypot Exploit Scanner Detected",
-            {
-                "IP Address": client_ip,
-                "Path Probed": request.url.path,
-                "Method": request.method,
-                "User-Agent": (request.headers.get("user-agent") or "")[:120],
-            },
-        )
-        return JSONResponse(status_code=404, content={"detail": "Not found"})
-
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    return response
 
 @app.get("/")
 def root():

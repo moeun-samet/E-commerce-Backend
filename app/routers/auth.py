@@ -42,7 +42,14 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token is invalid or expired"
         )
-    user = db.query(User).filter(User.id == int(payload["sub"])).first()
+    try:
+        user_id = int(payload["sub"])
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token subject is invalid",
+        ) from exc
+    user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     if not user.is_active:
@@ -51,6 +58,10 @@ def get_current_user(
 
 def require_staff(current_user: User = Depends(get_current_user)) -> User:
     if current_user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value]:
+        send_security_alert(
+            "🚨 Unauthorized Staff Endpoint Access",
+            {"User Email": current_user.email, "Role": current_user.role},
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Staff permission required",
@@ -59,6 +70,10 @@ def require_staff(current_user: User = Depends(get_current_user)) -> User:
 
 def require_admin(current_user: User = Depends(get_current_user)) -> User:
     if current_user.role != UserRole.ADMIN.value:
+        send_security_alert(
+            "🚨 Unauthorized Admin Endpoint Access",
+            {"User Email": current_user.email, "Role": current_user.role},
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin permission required",

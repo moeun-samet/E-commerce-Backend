@@ -11,6 +11,7 @@ import requests
 _LOCK = threading.Lock()
 _FAILED_ATTEMPTS: Dict[str, List[float]] = defaultdict(list)
 _BLOCKED_UNTIL: Dict[str, float] = {}
+_RATE_BUCKETS: Dict[str, List[float]] = defaultdict(list)
 
 _CONFIG_CACHE: Dict[str, object] = {
     "token": "",
@@ -143,7 +144,22 @@ def detect_latest_chat_id(token: str) -> Optional[Dict[str, str]]:
         return None
 
 
-def check_login_blocked(ip: str, email: str) -> Optional[int]:
+def check_rate_limit(bucket: str, key: str, max_hits: int, window_seconds: int) -> Optional[int]:
+    """Generic sliding-window rate limiter; returns retry-after seconds if exceeded."""
+    now = time.time()
+    full_key = f"{bucket}:{key}"
+    with _LOCK:
+        recent = [t for t in _RATE_BUCKETS[full_key] if now - t <= window_seconds]
+        if len(recent) >= max_hits:
+            _RATE_BUCKETS[full_key] = recent
+            oldest = recent[0]
+            return max(1, int(window_seconds - (now - oldest)) + 1)
+        recent.append(now)
+        _RATE_BUCKETS[full_key] = recent
+    return None
+
+
+def check_login_blocked(ip: str, email: str, db=None) -> Optional[int]:
     """Return remaining block seconds if IP or email is currently rate-limited."""
     now = time.time()
     keys = [f"ip:{ip}", f"email:{email.lower()}"]
@@ -154,6 +170,39 @@ def check_login_blocked(ip: str, email: str) -> Optional[int]:
                 return int(until - now) + 1
             if key in _BLOCKED_UNTIL:
                 del _BLOCKED_UNTIL[key]
+
+    if db is not None:
+        try:
+            from datetime import timedelta
+            from sqlalchemy import or_
+            from app.models.activity_log import LoginActivityLog
+
+            cutoff = datetime.now(timezone.utc) - timedelta(seconds=WINDOW_SECONDS)
+            recent_logs = (
+                db.query(LoginActivityLog)
+                .filter(
+                    LoginActivityLog.created_at >= cutoff,
+                    or_(
+                        LoginActivityLog.ip_address == ip,
+                        LoginActivityLog.email == email.lower(),
+                    ),
+                )
+                .order_by(LoginActivityLog.created_at.desc(), LoginActivityLog.id.desc())
+                .limit(MAX_FAILED_ATTEMPTS)
+                .all()
+            )
+            if len(recent_logs) >= MAX_FAILED_ATTEMPTS and all(
+                log.status in ("failed", "blocked") for log in recent_logs
+            ):
+                newest_ts = recent_logs[0].created_at
+                if newest_ts is not None:
+                    if newest_ts.tzinfo is None:
+                        newest_ts = newest_ts.replace(tzinfo=timezone.utc)
+                    elapsed = (datetime.now(timezone.utc) - newest_ts).total_seconds()
+                    if elapsed < BLOCK_DURATION_SECONDS:
+                        return max(1, int(BLOCK_DURATION_SECONDS - elapsed) + 1)
+        except Exception:
+            pass
     return None
 
 

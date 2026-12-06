@@ -4,7 +4,7 @@ from datetime import datetime
 
 class OrderItemCreate(BaseModel):
     product_id: int = Field(gt=0)
-    quantity: int = Field(gt=0)
+    quantity: int = Field(gt=0, le=200)
 
 class OrderCreate(BaseModel):
     order_type: Literal["DELIVERY", "DINE_IN", "TAKEAWAY"] = "DELIVERY"

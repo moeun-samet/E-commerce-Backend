@@ -4,7 +4,7 @@ from typing import List
 from app.core.database import get_db
 from app.models.branch import Branch
 from app.schemas.branch import BranchCreate, BranchUpdate, BranchResponse
-from app.routers.auth import get_current_user
+from app.routers.auth import get_current_user, require_permission
 from app.models.user import User, UserRole
 from app.services.backup_restore_service import protect_or_archive_delete
 from app.services.telegram_security_service import send_security_alert
@@ -36,11 +36,9 @@ def get_branch_by_id(branch_id: int, db: Session = Depends(get_db)):
 def create_branch(
     branch_in: BranchCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("branches"))
 ):
-    """🔒 Protected endpoint: Create a new branch (Admin only)."""
-    if current_user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
+    """🔒 Protected endpoint: Create a new branch (Admin or permitted Staff)."""
     
     existing = db.query(Branch).filter(
         (Branch.name == branch_in.name) | (Branch.code == branch_in.code)
@@ -59,11 +57,9 @@ def update_branch(
     branch_id: int,
     branch_in: BranchUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_permission("branches"))
 ):
-    """🔒 Protected endpoint: Update store branch details (Admin only)."""
-    if current_user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value]:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
+    """🔒 Protected endpoint: Update store branch details (Admin or permitted Staff)."""
     
     branch = db.query(Branch).filter(Branch.id == branch_id).first()
     if not branch:

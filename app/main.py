@@ -29,6 +29,8 @@ with engine.begin() as conn:
     user_cols = {col["name"] for col in inspect(conn).get_columns("users")}
     if "permissions" not in user_cols:
         conn.execute(text("ALTER TABLE users ADD COLUMN permissions TEXT"))
+    if "token_version" not in user_cols:
+        conn.execute(text("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"))
     sec_cols = {col["name"] for col in inspect(conn).get_columns("security_settings")}
     if "auto_reload_deleted_data" not in sec_cols:
         conn.execute(
@@ -63,12 +65,15 @@ async def lifespan(app_instance: FastAPI):
         )
 
 
+_is_production = settings.ENVIRONMENT.strip().lower() == "production"
+
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
     description="Omni POS and delivery API with authenticated real-time order events.",
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url=None if _is_production else "/docs",
+    redoc_url=None if _is_production else "/redoc",
+    openapi_url=None if _is_production else "/openapi.json",
     lifespan=lifespan,
 )
 
@@ -146,7 +151,6 @@ app.add_middleware(
             "https://e-commerce-frontend-nine-lime.vercel.app",
         }
     ),
-    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],

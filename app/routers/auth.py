@@ -20,6 +20,7 @@ from app.schemas.auth import (
 from app.services.auth_service import verify_google_token
 from app.services.telegram_security_service import (
     check_login_blocked,
+    check_rate_limit,
     clear_failed_logins,
     record_failed_login,
     send_security_alert,
@@ -54,7 +55,84 @@ def get_current_user(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     if not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
+    token_tv = payload.get("tv", 1) if isinstance(payload, dict) else 1
+    if int(token_tv) != int(user.token_version or 1):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired or revoked. Please log in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return user
+
+
+DEFAULT_ROLE_PERMISSIONS = {
+    UserRole.CASHIER.value: {
+        "pos",
+        "kds",
+        "dispatcher",
+        "products",
+        "categories",
+        "branches",
+        "customers",
+        "reports",
+    },
+    UserRole.DRIVER.value: set(),
+    UserRole.CUSTOMER.value: set(),
+}
+
+
+def _parse_user_permissions(raw_perms) -> Optional[set]:
+    """Parse per-user custom permissions when explicitly assigned."""
+    if raw_perms is None:
+        return None
+    if isinstance(raw_perms, (list, tuple, set)):
+        return {str(p).strip() for p in raw_perms if str(p).strip()}
+    if isinstance(raw_perms, dict):
+        return {str(k).strip() for k, v in raw_perms.items() if v and str(k).strip()}
+    if isinstance(raw_perms, str):
+        text = raw_perms.strip()
+        if not text:
+            return None
+        if text.startswith("[") or text.startswith("{"):
+            try:
+                return _parse_user_permissions(json.loads(text))
+            except Exception:
+                pass
+        return {p.strip() for p in text.split(",") if p.strip()}
+    return None
+
+
+def user_has_permission(user: User, *required_keys: str) -> bool:
+    """Return True if admin or user holds any of the required module permissions."""
+    if user.role == UserRole.ADMIN.value:
+        return True
+    custom_perms = _parse_user_permissions(getattr(user, "permissions", None))
+    effective = custom_perms if custom_perms is not None else DEFAULT_ROLE_PERMISSIONS.get(user.role, set())
+    return any(key in effective for key in required_keys)
+
+
+def require_permission(tab_key: str):
+    """Dependency requiring staff role plus a specific module permission."""
+    def _dep(current_user: User = Depends(require_staff)) -> User:
+        if not user_has_permission(current_user, tab_key):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Permission '{tab_key}' is required.",
+            )
+        return current_user
+    return _dep
+
+
+def require_any_permission(*tab_keys: str):
+    """Dependency requiring staff role plus any of the listed module permissions."""
+    def _dep(current_user: User = Depends(require_staff)) -> User:
+        if not user_has_permission(current_user, *tab_keys):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have permission to perform this action.",
+            )
+        return current_user
+    return _dep
 
 def require_staff(current_user: User = Depends(get_current_user)) -> User:
     if current_user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value]:
@@ -138,7 +216,7 @@ def user_login(request: LoginRequest, http_request: Request, db: Session = Depen
     email_clean = request.email.strip().lower()
     client_ip = _extract_client_ip(http_request)
     user_agent = http_request.headers.get("user-agent")
-    blocked_secs = check_login_blocked(client_ip, email_clean)
+    blocked_secs = check_login_blocked(client_ip, email_clean, db=db)
     if blocked_secs:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -183,7 +261,7 @@ def user_login(request: LoginRequest, http_request: Request, db: Session = Depen
                 "Device": (user_agent or "")[:120],
             },
         )
-    access_token = create_access_token(subject=user.id)
+    access_token = create_access_token(subject=user.id, token_version=user.token_version or 1)
     return AuthResponse(
         access_token=access_token,
         token_type="bearer",
@@ -191,8 +269,15 @@ def user_login(request: LoginRequest, http_request: Request, db: Session = Depen
     )
 
 @router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
-def user_register(request: RegisterRequest, db: Session = Depends(get_db)):
+def user_register(request: RegisterRequest, http_request: Request, db: Session = Depends(get_db)):
     """Register a new customer account."""
+    client_ip = _extract_client_ip(http_request)
+    retry_secs = check_rate_limit("register", client_ip, max_hits=5, window_seconds=900)
+    if retry_secs:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many registration attempts. Please try again in {retry_secs} seconds.",
+        )
     email_clean = request.email.strip().lower()
     if not email_clean or "@" not in email_clean:
         raise HTTPException(
@@ -224,7 +309,7 @@ def user_register(request: RegisterRequest, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(new_user)
     
-    access_token = create_access_token(subject=new_user.id)
+    access_token = create_access_token(subject=new_user.id, token_version=new_user.token_version or 1)
     return AuthResponse(
         access_token=access_token,
         token_type="bearer",
@@ -237,7 +322,7 @@ def admin_login(request: AdminLoginRequest, http_request: Request, db: Session =
     email_clean = request.email.strip().lower()
     client_ip = _extract_client_ip(http_request)
     user_agent = http_request.headers.get("user-agent")
-    blocked_secs = check_login_blocked(client_ip, email_clean)
+    blocked_secs = check_login_blocked(client_ip, email_clean, db=db)
     if blocked_secs:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -292,7 +377,7 @@ def admin_login(request: AdminLoginRequest, http_request: Request, db: Session =
                 "Device": (user_agent or "")[:120],
             },
         )
-    access_token = create_access_token(subject=user.id)
+    access_token = create_access_token(subject=user.id, token_version=user.token_version or 1)
     return AuthResponse(
         access_token=access_token,
         token_type="bearer",
@@ -302,6 +387,13 @@ def admin_login(request: AdminLoginRequest, http_request: Request, db: Session =
 @router.post("/google", response_model=AuthResponse)
 def login_with_google(request: GoogleLoginRequest, http_request: Request, db: Session = Depends(get_db)):
     """Authenticate with Google ID Token."""
+    client_ip = _extract_client_ip(http_request)
+    retry_secs = check_rate_limit("google_login", client_ip, max_hits=15, window_seconds=300)
+    if retry_secs:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many login attempts. Please try again in {retry_secs} seconds.",
+        )
     profile = verify_google_token(request.id_token)
     email = profile["email"].strip().lower()
     
@@ -319,6 +411,11 @@ def login_with_google(request: GoogleLoginRequest, http_request: Request, db: Se
         db.commit()
         db.refresh(user)
     else:
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Account is deactivated",
+            )
         if profile.get("avatar_url"):
             user.avatar_url = profile["avatar_url"]
         if profile.get("full_name"):
@@ -338,12 +435,23 @@ def login_with_google(request: GoogleLoginRequest, http_request: Request, db: Se
                 "Method": "Google OAuth",
             },
         )
-    access_token = create_access_token(subject=user.id)
+    access_token = create_access_token(subject=user.id, token_version=user.token_version or 1)
     return AuthResponse(
         access_token=access_token,
         token_type="bearer",
         user=UserResponse.from_orm(user)
     )
+
+
+@router.post("/logout")
+def logout_current_session(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Revoke all existing JWT access tokens for the current user."""
+    current_user.token_version = (current_user.token_version or 1) + 1
+    db.commit()
+    return {"message": "Logged out and active tokens revoked."}
 
 @router.get("/me", response_model=UserResponse)
 def get_profile(current_user: User = Depends(get_current_user)):
@@ -372,6 +480,7 @@ def update_profile(
                     detail="Current password does not match"
                 )
         current_user.hashed_password = get_password_hash(profile_in.new_password)
+        current_user.token_version = (current_user.token_version or 1) + 1
     
     db.commit()
     db.refresh(current_user)
@@ -450,16 +559,24 @@ def update_user(
         target_user.full_name = request.full_name
     if request.phone is not None:
         target_user.phone = request.phone
-    if request.role is not None:
+    revoke_sessions = False
+    if request.role is not None and request.role != target_user.role:
         target_user.role = request.role
+        revoke_sessions = True
     if request.is_active is not None:
+        if not request.is_active and target_user.is_active:
+            revoke_sessions = True
         target_user.is_active = request.is_active
     if request.avatar_url is not None:
         target_user.avatar_url = request.avatar_url
     if request.permissions is not None:
         target_user.permissions = json.dumps(request.permissions)
+        revoke_sessions = True
     if request.password:
         target_user.hashed_password = get_password_hash(request.password)
+        revoke_sessions = True
+    if revoke_sessions:
+        target_user.token_version = (target_user.token_version or 1) + 1
         
     db.commit()
     db.refresh(target_user)

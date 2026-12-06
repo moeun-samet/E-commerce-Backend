@@ -252,7 +252,8 @@ def trigger_auto_sync_if_enabled(db: Session) -> None:
         if (
             not setting
             or not setting.google_sheet_id
-            or not (setting.auto_sync_sheets or setting.storage_provider == "google_sheets")
+            or setting.storage_provider != "google_sheets"
+            or not setting.auto_sync_sheets
             or not is_google_credentials_configured()
         ):
             return

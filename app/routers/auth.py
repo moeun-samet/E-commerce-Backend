@@ -187,7 +187,7 @@ def user_register(request: RegisterRequest, db: Session = Depends(get_db)):
     )
 
 @router.post("/admin-login", response_model=AuthResponse)
-def admin_login(request: AdminLoginRequest, db: Session = Depends(get_db)):
+def admin_login(request: AdminLoginRequest, http_request: Request, db: Session = Depends(get_db)):
     """Authenticate Admin/Cashier with Email and Password."""
     email_clean = request.email.strip().lower()
     user = db.query(User).filter(User.email.ilike(email_clean)).first()
@@ -218,7 +218,7 @@ def admin_login(request: AdminLoginRequest, db: Session = Depends(get_db)):
             detail="Invalid email or password"
         )
     
-    _record_login_activity(db, http_request, email, user, "google", "success")
+    _record_login_activity(db, http_request, email_clean, user, "password", "success")
     access_token = create_access_token(subject=user.id)
     return AuthResponse(
         access_token=access_token,
@@ -255,7 +255,7 @@ def login_with_google(request: GoogleLoginRequest, http_request: Request, db: Se
         db.commit()
         db.refresh(user)
         
-    _record_login_activity(db, http_request, email, user, "google", "success")
+    _record_login_activity(db, http_request, email_clean, user, "password", "success")
     access_token = create_access_token(subject=user.id)
     return AuthResponse(
         access_token=access_token,

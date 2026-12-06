@@ -13,6 +13,7 @@ from app.services.google_sheets_service import (
     get_bot_email,
     get_or_create_storage_setting,
     is_google_credentials_configured,
+    pull_catalog_from_sheet,
     sync_all_data_to_sheet,
 )
 
@@ -144,4 +145,40 @@ def sync_storage_now(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Failed to sync to Google Sheets: {exc}",
+        )
+
+
+@router.post("/pull")
+def pull_from_google_sheet(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_admin(current_user)
+    setting = get_or_create_storage_setting(db)
+    if not setting.google_sheet_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No Google Sheet is connected yet.",
+        )
+    if not is_google_credentials_configured():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="GOOGLE_SERVICE_ACCOUNT_JSON is not configured on the backend server.",
+        )
+
+    try:
+        counts = pull_catalog_from_sheet(db, setting.google_sheet_id)
+        setting.last_synced_at = datetime.now(timezone.utc)
+        setting.last_sync_status = "success"
+        setting.last_sync_error = None
+        db.commit()
+        db.refresh(setting)
+        return {**_serialize_setting(setting), "pull_counts": counts}
+    except Exception as exc:
+        setting.last_sync_status = "error"
+        setting.last_sync_error = str(exc)[:500]
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to pull from Google Sheets: {exc}",
         )

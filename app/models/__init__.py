@@ -5,6 +5,7 @@ from app.models.category import Category
 from app.models.branch import Branch
 from app.models.activity_log import LoginActivityLog
 from app.models.storage_setting import StorageSetting
+from app.models.security_setting import SecuritySetting
 
 __all__ = [
     "User",
@@ -17,5 +18,6 @@ __all__ = [
     "Category",
     "Branch",
     "LoginActivityLog",
-    "StorageSetting"
+    "StorageSetting",
+    "SecuritySetting"
 ]

@@ -18,6 +18,12 @@ from app.schemas.auth import (
     UserResponse
 )
 from app.services.auth_service import verify_google_token
+from app.services.telegram_security_service import (
+    check_login_blocked,
+    clear_failed_logins,
+    record_failed_login,
+    send_security_alert,
+)
 from typing import Optional
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -115,10 +121,20 @@ def _record_login_activity(
 def user_login(request: LoginRequest, http_request: Request, db: Session = Depends(get_db)):
     """Authenticate any user (customer, driver, cashier, admin) with Email and Password."""
     email_clean = request.email.strip().lower()
+    client_ip = _extract_client_ip(http_request)
+    user_agent = http_request.headers.get("user-agent")
+    blocked_secs = check_login_blocked(client_ip, email_clean)
+    if blocked_secs:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many failed login attempts. Try again in {blocked_secs} seconds.",
+        )
+
     user = db.query(User).filter(User.email.ilike(email_clean)).first()
     
     if not user:
         _record_login_activity(db, http_request, email_clean, None, "password", "failed")
+        record_failed_login(client_ip, email_clean, user_agent, "Unknown email")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password"
@@ -126,6 +142,7 @@ def user_login(request: LoginRequest, http_request: Request, db: Session = Depen
     
     if not user.is_active:
         _record_login_activity(db, http_request, email_clean, user, "password", "blocked")
+        record_failed_login(client_ip, email_clean, user_agent, "Deactivated account")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is suspended or deactivated"
@@ -133,12 +150,24 @@ def user_login(request: LoginRequest, http_request: Request, db: Session = Depen
     
     if not user.hashed_password or not verify_password(request.password, user.hashed_password):
         _record_login_activity(db, http_request, email_clean, user, "password", "failed")
+        record_failed_login(client_ip, email_clean, user_agent, "Wrong password")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password"
         )
     
+    clear_failed_logins(client_ip, email_clean)
     _record_login_activity(db, http_request, email_clean, user, "password", "success")
+    if user.role == UserRole.ADMIN.value:
+        send_security_alert(
+            "🔐 Admin Login Detected",
+            {
+                "Admin Email": user.email,
+                "IP Address": client_ip,
+                "Method": "App / Password Login",
+                "Device": (user_agent or "")[:120],
+            },
+        )
     access_token = create_access_token(subject=user.id)
     return AuthResponse(
         access_token=access_token,
@@ -191,9 +220,20 @@ def user_register(request: RegisterRequest, db: Session = Depends(get_db)):
 def admin_login(request: AdminLoginRequest, http_request: Request, db: Session = Depends(get_db)):
     """Authenticate Admin/Cashier with Email and Password."""
     email_clean = request.email.strip().lower()
+    client_ip = _extract_client_ip(http_request)
+    user_agent = http_request.headers.get("user-agent")
+    blocked_secs = check_login_blocked(client_ip, email_clean)
+    if blocked_secs:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many failed login attempts. Try again in {blocked_secs} seconds.",
+        )
+
     user = db.query(User).filter(User.email.ilike(email_clean)).first()
     
     if not user:
+        _record_login_activity(db, http_request, email_clean, None, "password", "failed")
+        record_failed_login(client_ip, email_clean, user_agent, "Admin Portal unknown email")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password"
@@ -201,12 +241,16 @@ def admin_login(request: AdminLoginRequest, http_request: Request, db: Session =
     
     # Check if user has permission to access POS / Driver Web Portal
     if user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value, UserRole.DRIVER.value]:
+        _record_login_activity(db, http_request, email_clean, user, "password", "blocked")
+        record_failed_login(client_ip, email_clean, user_agent, "Unauthorized customer tried Admin Portal")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied: Account is not authorized for Staff / Driver Portal."
         )
     
     if not user.is_active:
+        _record_login_activity(db, http_request, email_clean, user, "password", "blocked")
+        record_failed_login(client_ip, email_clean, user_agent, "Deactivated staff account")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is suspended or deactivated"
@@ -214,12 +258,25 @@ def admin_login(request: AdminLoginRequest, http_request: Request, db: Session =
     
     # Verify password
     if not user.hashed_password or not verify_password(request.password, user.hashed_password):
+        _record_login_activity(db, http_request, email_clean, user, "password", "failed")
+        record_failed_login(client_ip, email_clean, user_agent, "Admin Portal wrong password")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password"
         )
     
+    clear_failed_logins(client_ip, email_clean)
     _record_login_activity(db, http_request, email_clean, user, "password", "success")
+    if user.role == UserRole.ADMIN.value:
+        send_security_alert(
+            "🔐 Admin Login Detected",
+            {
+                "Admin Email": user.email,
+                "IP Address": client_ip,
+                "Method": "Web Admin Portal",
+                "Device": (user_agent or "")[:120],
+            },
+        )
     access_token = create_access_token(subject=user.id)
     return AuthResponse(
         access_token=access_token,
@@ -257,6 +314,15 @@ def login_with_google(request: GoogleLoginRequest, http_request: Request, db: Se
         db.refresh(user)
         
     _record_login_activity(db, http_request, email, user, "google", "success")
+    if user.role == UserRole.ADMIN.value:
+        send_security_alert(
+            "🔐 Admin Login Detected (Google)",
+            {
+                "Admin Email": user.email,
+                "IP Address": _extract_client_ip(http_request),
+                "Method": "Google OAuth",
+            },
+        )
     access_token = create_access_token(subject=user.id)
     return AuthResponse(
         access_token=access_token,
@@ -382,6 +448,14 @@ def update_user(
         
     db.commit()
     db.refresh(target_user)
+    send_security_alert(
+        "🛡️ Staff Account / Permissions Updated",
+        {
+            "Target User": target_user.email,
+            "Role": target_user.role,
+            "Updated By": current_user.email,
+        },
+    )
     return UserResponse.from_orm(target_user)
 
 @router.delete("/users/{user_id}")
@@ -401,8 +475,16 @@ def delete_user(
     if not target_user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     
+    deleted_email = target_user.email
     db.delete(target_user)
     db.commit()
+    send_security_alert(
+        "⚠️ User Account Deleted",
+        {
+            "Deleted Account": deleted_email,
+            "Deleted By": current_user.email,
+        },
+    )
     return {"message": f"User #{user_id} deleted successfully"}
 
 

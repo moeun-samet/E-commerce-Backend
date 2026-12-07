@@ -32,3 +32,13 @@ def invalidate_catalog_cache() -> None:
         for k in list(_CACHE_STORE.keys()):
             if k.startswith(("products:", "categories:", "branches:", "catalog:")):
                 _CACHE_STORE.pop(k, None)
+
+
+def invalidate_user_cache(user_id: Optional[int] = None) -> None:
+    with _CACHE_LOCK:
+        if user_id is None:
+            for k in list(_CACHE_STORE.keys()):
+                if k.startswith("user:auth:"):
+                    _CACHE_STORE.pop(k, None)
+        else:
+            _CACHE_STORE.pop(f"user:auth:{user_id}", None)

@@ -3,17 +3,29 @@ from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from app.core.config import settings
 
-# PostgreSQL connection engine with pre-ping and connection recycle
+_connect_args = (
+    {"connect_timeout": 8}
+    if settings.SQLALCHEMY_DATABASE_URI.startswith("postgresql")
+    else {}
+)
+
+# PostgreSQL connection engine with connection recycling (no per-checkout SELECT 1 RTT)
 engine = create_engine(
     settings.SQLALCHEMY_DATABASE_URI,
     pool_size=10,
     max_overflow=20,
-    pool_recycle=300,
-    pool_pre_ping=True,
-    echo=False
+    pool_recycle=120,
+    pool_pre_ping=False,
+    connect_args=_connect_args,
+    echo=False,
 )
 
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+SessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    expire_on_commit=False,
+    bind=engine,
+)
 
 Base = declarative_base()
 

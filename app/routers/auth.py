@@ -1,7 +1,9 @@
 import json
+from types import SimpleNamespace
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
+from app.core.cache import cache_get, cache_set, invalidate_user_cache
 from app.core.database import get_db
 from app.core.security import create_access_token, decode_access_token, verify_password, get_password_hash
 from app.models.user import User, UserRole
@@ -50,9 +52,26 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token subject is invalid",
         ) from exc
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    cache_key = f"user:auth:{user_id}"
+    user = cache_get(cache_key)
+    if user is None:
+        db_user = db.query(User).filter(User.id == user_id).first()
+        if not db_user:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        user = SimpleNamespace(
+            id=db_user.id,
+            email=db_user.email,
+            full_name=db_user.full_name,
+            phone=db_user.phone,
+            avatar_url=db_user.avatar_url,
+            role=db_user.role,
+            is_active=bool(db_user.is_active),
+            permissions=db_user.permissions,
+            token_version=int(db_user.token_version or 1),
+            created_at=db_user.created_at,
+        )
+        cache_set(cache_key, user, ttl_seconds=20.0)
+
     if not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
     raw_tv = payload.get("tv", 1) if isinstance(payload, dict) else 1
@@ -461,14 +480,17 @@ def logout_current_session(
     db: Session = Depends(get_db),
 ):
     """Revoke all existing JWT access tokens for the current user."""
-    current_user.token_version = (current_user.token_version or 1) + 1
-    db.commit()
+    db_user = db.query(User).filter(User.id == current_user.id).first()
+    if db_user:
+        db_user.token_version = (db_user.token_version or 1) + 1
+        db.commit()
+    invalidate_user_cache(current_user.id)
     return {"message": "Logged out and active tokens revoked."}
 
 @router.get("/me", response_model=UserResponse)
 def get_profile(current_user: User = Depends(get_current_user)):
     """🔒 Protected endpoint: Get currently logged-in user profile."""
-    return UserResponse.from_orm(current_user)
+    return UserResponse.model_validate(current_user)
 
 @router.put("/profile", response_model=UserResponse)
 def update_profile(
@@ -477,31 +499,35 @@ def update_profile(
     db: Session = Depends(get_db)
 ):
     """🔒 Protected endpoint: Update full name, avatar, phone, or password."""
+    db_user = db.query(User).filter(User.id == current_user.id).first()
+    if not db_user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     if profile_in.full_name is not None:
-        current_user.full_name = profile_in.full_name
+        db_user.full_name = profile_in.full_name
     if profile_in.phone is not None:
-        current_user.phone = profile_in.phone
+        db_user.phone = profile_in.phone
     if profile_in.avatar_url is not None:
-        current_user.avatar_url = profile_in.avatar_url
+        db_user.avatar_url = profile_in.avatar_url
     
     new_access_token = None
     if profile_in.new_password:
-        if current_user.hashed_password:
-            if not profile_in.current_password or not verify_password(profile_in.current_password, current_user.hashed_password):
+        if db_user.hashed_password:
+            if not profile_in.current_password or not verify_password(profile_in.current_password, db_user.hashed_password):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Current password does not match"
                 )
-        current_user.hashed_password = get_password_hash(profile_in.new_password)
-        current_user.token_version = (current_user.token_version or 1) + 1
+        db_user.hashed_password = get_password_hash(profile_in.new_password)
+        db_user.token_version = (db_user.token_version or 1) + 1
         new_access_token = create_access_token(
-            subject=current_user.id,
-            token_version=current_user.token_version,
+            subject=db_user.id,
+            token_version=db_user.token_version,
         )
     
     db.commit()
-    db.refresh(current_user)
-    resp = UserResponse.model_validate(current_user)
+    db.refresh(db_user)
+    invalidate_user_cache(db_user.id)
+    resp = UserResponse.model_validate(db_user)
     resp.new_access_token = new_access_token
     return resp
 
@@ -602,6 +628,7 @@ def update_user(
         
     db.commit()
     db.refresh(target_user)
+    invalidate_user_cache(target_user.id)
     send_security_alert(
         "🛡️ Staff Account / Permissions Updated",
         {
@@ -638,6 +665,7 @@ def delete_user(
 
     db.delete(target_user)
     db.commit()
+    invalidate_user_cache(user_id)
     send_security_alert(
         "⚠️ User Account Deleted",
         {

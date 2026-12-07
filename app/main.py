@@ -41,6 +41,10 @@ with engine.begin() as conn:
                 "ALTER TABLE security_settings ADD COLUMN auto_reload_deleted_data BOOLEAN NOT NULL DEFAULT FALSE"
             )
         )
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_user_created ON orders (user_id, created_at DESC)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_status ON orders (status)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_order_items_order_id ON order_items (order_id)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_products_is_featured ON products (is_featured)"))
 
 with SessionLocal() as db:
     migrate_and_seed(db)

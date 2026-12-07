@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app.core.cache import invalidate_catalog_cache
 from app.core.database import get_db
 from app.models.user import User, UserRole
 from app.routers.auth import get_current_user
@@ -181,6 +182,7 @@ def pull_from_google_sheet(
 
     try:
         counts = pull_catalog_from_sheet(db, setting.google_sheet_id)
+        invalidate_catalog_cache()
         setting.last_synced_at = datetime.now(timezone.utc)
         setting.last_sync_status = "success"
         setting.last_sync_error = None

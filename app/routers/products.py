@@ -1,10 +1,16 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from typing import List, Optional
+from app.core.cache import cache_get, cache_set, invalidate_catalog_cache
 from app.core.database import get_db
+from app.models.branch import Branch
+from app.models.category import Category
 from app.models.order import OrderItem
 from app.models.product import Product
 from app.models.user import User
+from app.schemas.branch import BranchResponse
+from app.schemas.category import CategoryResponse
 from app.schemas.product import (
     ProductResponse,
     PublicProductResponse,
@@ -27,6 +33,14 @@ def get_products(
     db: Session = Depends(get_db)
 ):
     """Public: Retrieve products list with optional category, search, and featured filters."""
+    cache_key = None
+    if not search:
+        cat_key = (category or "all").strip().lower()
+        cache_key = f"products:public:{cat_key}:{featured}"
+        cached = cache_get(cache_key)
+        if cached is not None:
+            return JSONResponse(content=cached)
+
     query = db.query(Product)
     if category and category.lower() != "all":
         query = query.filter(Product.category == category)
@@ -36,14 +50,58 @@ def get_products(
         )
     if featured is not None:
         query = query.filter(Product.is_featured == featured)
-    return query.all()
+    rows = query.all()
+    if cache_key:
+        serialized = [PublicProductResponse.model_validate(r).model_dump(mode="json") for r in rows]
+        cache_set(cache_key, serialized, ttl_seconds=60.0)
+        return JSONResponse(content=serialized)
+    return rows
+
+
+@router.get("/bootstrap")
+def get_catalog_bootstrap(db: Session = Depends(get_db)):
+    """Public: Combined catalog payload (categories, branches, products) in 1 fast request."""
+    cache_key = "catalog:bootstrap:v1"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return JSONResponse(content=cached)
+
+    categories = (
+        db.query(Category)
+        .filter(Category.is_active == True)  # noqa: E712
+        .order_by(Category.display_order.asc(), Category.name.asc())
+        .all()
+    )
+    branches = (
+        db.query(Branch)
+        .filter(Branch.is_active == True)  # noqa: E712
+        .order_by(Branch.name.asc())
+        .all()
+    )
+    products = db.query(Product).all()
+
+    payload = {
+        "categories": [CategoryResponse.model_validate(c).model_dump(mode="json") for c in categories],
+        "branches": [BranchResponse.model_validate(b).model_dump(mode="json") for b in branches],
+        "products": [PublicProductResponse.model_validate(p).model_dump(mode="json") for p in products],
+    }
+    cache_set(cache_key, payload, ttl_seconds=60.0)
+    return JSONResponse(content=payload)
+
 
 @router.get("/admin/all", response_model=List[ProductResponse])
 def get_all_products_admin(
     current_user: User = Depends(require_any_permission("products", "pos")),
     db: Session = Depends(get_db),
 ):
-    return db.query(Product).order_by(Product.name.asc()).all()
+    cache_key = "products:admin:all"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return JSONResponse(content=cached)
+    rows = db.query(Product).order_by(Product.name.asc()).all()
+    serialized = [ProductResponse.model_validate(r).model_dump(mode="json") for r in rows]
+    cache_set(cache_key, serialized, ttl_seconds=30.0)
+    return JSONResponse(content=serialized)
 
 @router.get("/categories", response_model=List[str])
 def get_categories(db: Session = Depends(get_db)):
@@ -77,6 +135,7 @@ def create_product(
     db.add(product)
     db.commit()
     db.refresh(product)
+    invalidate_catalog_cache()
     _publish_product_update(product)
     schedule_auto_sync_in_background()
     return product
@@ -107,6 +166,7 @@ def update_product(
         setattr(product, key, value)
     db.commit()
     db.refresh(product)
+    invalidate_catalog_cache()
     _publish_product_update(product)
     schedule_auto_sync_in_background()
     return product
@@ -134,6 +194,7 @@ def delete_product(
         return None
     db.delete(product)
     db.commit()
+    invalidate_catalog_cache()
     realtime_hub.publish(
         "catalog",
         {"type": "product.deleted", "data": {"product_id": product_id}},

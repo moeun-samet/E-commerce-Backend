@@ -4,6 +4,7 @@ from typing import Any, Dict, Tuple
 
 from sqlalchemy.orm import Session
 
+from app.core.cache import invalidate_catalog_cache
 from app.models.branch import Branch
 from app.models.category import Category
 from app.models.deleted_backup import DeletedBackup
@@ -171,6 +172,7 @@ def restore_single_backup(db: Session, backup_id: int, restored_by: str) -> Dele
     label = _restore_payload(db, backup)
     db.commit()
     db.refresh(backup)
+    invalidate_catalog_cache()
 
     if backup.entity_type == "product":
         realtime_hub.publish("catalog", {"type": "product.restored", "data": {"name": label}})
@@ -203,6 +205,7 @@ def restore_all_backups(db: Session, restored_by: str) -> int:
 
     if count > 0:
         db.commit()
+        invalidate_catalog_cache()
         realtime_hub.publish("catalog", {"type": "catalog.restored", "data": {"count": count}})
         send_security_alert(
             "♻️ MASS DATA RECOVERY: All Deleted Items Reloaded!",

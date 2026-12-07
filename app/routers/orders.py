@@ -1,6 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
 from typing import List
@@ -163,6 +163,15 @@ async def customer_order_events(websocket: WebSocket, order_id: int):
     await _serve_events(websocket, f"order:{order_id}")
 
 
+def _grant_reward_card_in_background(user_id: int) -> None:
+    try:
+        with SessionLocal() as bg_db:
+            total_user_orders = bg_db.query(Order).filter(Order.user_id == user_id).count()
+            grant_order_reward_card(bg_db, user_id, total_user_orders)
+    except Exception:
+        pass
+
+
 @router.post("", response_model=OrderResponse, status_code=status.HTTP_201_CREATED)
 def create_order(
     order_in: OrderCreate,
@@ -241,8 +250,7 @@ def create_order(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Insufficient stock for {product.name}",
             )
-        db.refresh(product, attribute_names=["stock"])
-        changed_stock[product_id] = product.stock
+        changed_stock[product_id] = max(0, (product.stock or 0) - quantity)
 
     promo_code = (order_in.promo_code or "").strip().upper()
     delivery_fee = 1.50 if order_in.order_type == "DELIVERY" else 0.0
@@ -317,10 +325,8 @@ def create_order(
         applied_card.is_used = True
         applied_card.used_order_id = new_order.id
     db.commit()
-    db.refresh(new_order)
     if current_user.role == UserRole.CUSTOMER.value:
-        total_user_orders = db.query(Order).filter(Order.user_id == current_user.id).count()
-        grant_order_reward_card(db, current_user.id, total_user_orders)
+        background_tasks.add_task(_grant_reward_card_in_background, current_user.id)
     background_tasks.add_task(
         send_order_confirmation_email,
         current_user.email,
@@ -352,6 +358,7 @@ def create_order(
 
 @router.get("/my-orders", response_model=List[OrderResponse])
 def get_my_orders(
+    limit: int = Query(50, ge=1, le=200),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -361,6 +368,7 @@ def get_my_orders(
         .options(selectinload(Order.items))
         .filter(Order.user_id == current_user.id)
         .order_by(Order.created_at.desc())
+        .limit(limit)
         .all()
     )
     return orders
@@ -483,7 +491,13 @@ def update_driver_location(
     if current_user.role != UserRole.DRIVER.value:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Driver access required")
 
-    order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
+    order = (
+        db.query(Order)
+        .options(selectinload(Order.items))
+        .filter(Order.id == order_id)
+        .with_for_update()
+        .first()
+    )
     if not order:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
     if order.driver_user_id != current_user.id:
@@ -523,7 +537,13 @@ def driver_mark_delivered(
     if current_user.role != UserRole.DRIVER.value:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Driver access required")
 
-    order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
+    order = (
+        db.query(Order)
+        .options(selectinload(Order.items))
+        .filter(Order.id == order_id)
+        .with_for_update()
+        .first()
+    )
     if not order:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
     if order.driver_user_id != current_user.id:
@@ -536,7 +556,6 @@ def driver_mark_delivered(
 
     order.status = OrderStatus.DELIVERED.value
     db.commit()
-    db.refresh(order)
     _publish_order_event(order, "order.updated")
     return order
 
@@ -550,7 +569,13 @@ def driver_accept_order(
     if current_user.role != UserRole.DRIVER.value:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Driver access required")
 
-    order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
+    order = (
+        db.query(Order)
+        .options(selectinload(Order.items))
+        .filter(Order.id == order_id)
+        .with_for_update()
+        .first()
+    )
     if not order:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
     if order.driver_user_id != current_user.id:
@@ -560,7 +585,6 @@ def driver_accept_order(
 
     order.driver_accept_status = "ACCEPTED"
     db.commit()
-    db.refresh(order)
     _publish_order_event(order, "order.updated")
     return order
 
@@ -574,7 +598,13 @@ def driver_decline_order(
     if current_user.role != UserRole.DRIVER.value:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Driver access required")
 
-    order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
+    order = (
+        db.query(Order)
+        .options(selectinload(Order.items))
+        .filter(Order.id == order_id)
+        .with_for_update()
+        .first()
+    )
     if not order:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
     if order.driver_user_id != current_user.id:
@@ -592,7 +622,6 @@ def driver_decline_order(
     order.driver_longitude = None
     order.driver_location_updated_at = None
     db.commit()
-    db.refresh(order)
     _publish_order_event(order, "order.updated")
     return order
 
@@ -617,7 +646,13 @@ def update_order_status(
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Admin / Dispatcher updates delivery status."""
-    order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
+    order = (
+        db.query(Order)
+        .options(selectinload(Order.items))
+        .filter(Order.id == order_id)
+        .with_for_update()
+        .first()
+    )
     if not order:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
 
@@ -698,7 +733,6 @@ def update_order_status(
                 changed_stock[product.id] = product.stock
 
     db.commit()
-    db.refresh(order)
     _publish_order_event(order, "order.updated")
     if changed_stock:
         invalidate_catalog_cache()

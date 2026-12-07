@@ -4,6 +4,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, WebSocke
 from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
 from typing import List
+from app.core.cache import invalidate_catalog_cache
 from app.core.database import get_db, SessionLocal
 from app.models.discount_card import DiscountCard
 from app.models.order import Order, OrderItem, OrderStatus
@@ -329,6 +330,8 @@ def create_order(
         [(it.product_name, it.quantity, it.subtotal) for it in new_order.items],
     )
     _publish_order_event(new_order, "order.created")
+    if changed_stock:
+        invalidate_catalog_cache()
     for product_id, remaining_stock in changed_stock.items():
         realtime_hub.publish(
             "inventory",
@@ -697,6 +700,8 @@ def update_order_status(
     db.commit()
     db.refresh(order)
     _publish_order_event(order, "order.updated")
+    if changed_stock:
+        invalidate_catalog_cache()
     for product_id, remaining_stock in changed_stock.items():
         realtime_hub.publish(
             "inventory",

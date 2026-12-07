@@ -1,6 +1,8 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from typing import List
+from app.core.cache import cache_get, cache_set, invalidate_catalog_cache
 from app.core.database import get_db
 from app.models.branch import Branch
 from app.schemas.branch import BranchCreate, BranchUpdate, BranchResponse
@@ -18,10 +20,17 @@ def get_branches(
     db: Session = Depends(get_db)
 ):
     """List all store branches with optional active filter."""
+    cache_key = f"branches:list:{active_only}"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return JSONResponse(content=cached)
     query = db.query(Branch)
     if active_only:
         query = query.filter(Branch.is_active == True)
-    return query.order_by(Branch.name.asc()).all()
+    rows = query.order_by(Branch.name.asc()).all()
+    serialized = [BranchResponse.model_validate(r).model_dump(mode="json") for r in rows]
+    cache_set(cache_key, serialized, ttl_seconds=120.0)
+    return JSONResponse(content=serialized)
 
 @router.get("/{branch_id}", response_model=BranchResponse)
 def get_branch_by_id(branch_id: int, db: Session = Depends(get_db)):
@@ -50,6 +59,7 @@ def create_branch(
     db.add(branch)
     db.commit()
     db.refresh(branch)
+    invalidate_catalog_cache()
     return branch
 
 @router.put("/{branch_id}", response_model=BranchResponse)
@@ -87,6 +97,7 @@ def update_branch(
     
     db.commit()
     db.refresh(branch)
+    invalidate_catalog_cache()
     return branch
 
 @router.delete("/{branch_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -110,6 +121,7 @@ def delete_branch(
 
     db.delete(branch)
     db.commit()
+    invalidate_catalog_cache()
     send_security_alert(
         "🗑️ Branch Deleted",
         {"Branch": f"#{branch_id} {branch_name}", "Deleted By": current_user.email},

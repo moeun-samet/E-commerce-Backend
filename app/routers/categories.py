@@ -1,6 +1,8 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from typing import List, Optional
+from app.core.cache import cache_get, cache_set, invalidate_catalog_cache
 from app.core.database import get_db
 from app.models.category import Category
 from app.schemas.category import CategoryCreate, CategoryUpdate, CategoryResponse
@@ -18,10 +20,17 @@ def get_categories(
     db: Session = Depends(get_db)
 ):
     """List all categories with optional active filter."""
+    cache_key = f"categories:list:{active_only}"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return JSONResponse(content=cached)
     query = db.query(Category)
     if active_only:
         query = query.filter(Category.is_active == True)
-    return query.order_by(Category.display_order.asc(), Category.name.asc()).all()
+    rows = query.order_by(Category.display_order.asc(), Category.name.asc()).all()
+    serialized = [CategoryResponse.model_validate(r).model_dump(mode="json") for r in rows]
+    cache_set(cache_key, serialized, ttl_seconds=120.0)
+    return JSONResponse(content=serialized)
 
 @router.get("/{category_id}", response_model=CategoryResponse)
 def get_category_by_id(category_id: int, db: Session = Depends(get_db)):
@@ -50,6 +59,7 @@ def create_category(
     db.add(category)
     db.commit()
     db.refresh(category)
+    invalidate_catalog_cache()
     return category
 
 @router.put("/{category_id}", response_model=CategoryResponse)
@@ -87,6 +97,7 @@ def update_category(
     
     db.commit()
     db.refresh(category)
+    invalidate_catalog_cache()
     return category
 
 @router.delete("/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -110,6 +121,7 @@ def delete_category(
 
     db.delete(category)
     db.commit()
+    invalidate_catalog_cache()
     send_security_alert(
         "🗑️ Category Deleted",
         {"Category": f"#{category_id} {cat_name}", "Deleted By": current_user.email},

@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 import threading
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import inspect, text
 from app.core.config import settings
@@ -159,6 +160,8 @@ async def global_exception_handler(request: Request, exc: Exception):
         JSONResponse(status_code=500, content={"detail": "Internal server error"})
     )
 
+
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 app.add_middleware(
     CORSMiddleware,

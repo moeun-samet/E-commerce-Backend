@@ -2,7 +2,7 @@ import asyncio
 from datetime import datetime, timezone
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from typing import List
 from app.core.database import get_db, SessionLocal
 from app.models.discount_card import DiscountCard
@@ -75,6 +75,8 @@ def _publish_order_event(order: Order, event_type: str) -> None:
     }
     realtime_hub.publish("orders", event)
     realtime_hub.publish(f"order:{order.id}", event)
+    if order.user_id:
+        realtime_hub.publish(f"user:{order.user_id}", event)
 
 
 async def _authenticate_websocket(websocket: WebSocket) -> User | None:
@@ -136,6 +138,14 @@ async def admin_order_events(websocket: WebSocket):
         await websocket.close(code=1008)
         return
     await _serve_events(websocket, "orders")
+
+
+@router.websocket("/ws/my")
+async def user_order_events(websocket: WebSocket):
+    user = await _authenticate_websocket(websocket)
+    if not user:
+        return
+    await _serve_events(websocket, f"user:{user.id}")
 
 
 @router.websocket("/ws/{order_id}")
@@ -343,8 +353,30 @@ def get_my_orders(
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Customer views their order history."""
-    orders = db.query(Order).filter(Order.user_id == current_user.id).order_by(Order.created_at.desc()).all()
+    orders = (
+        db.query(Order)
+        .options(selectinload(Order.items))
+        .filter(Order.user_id == current_user.id)
+        .order_by(Order.created_at.desc())
+        .all()
+    )
     return orders
+
+
+@router.get("/my-orders/status-summary")
+def get_my_orders_status_summary(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Lightweight status-only order list for fast background/notification polling."""
+    rows = (
+        db.query(Order.id, Order.status)
+        .filter(Order.user_id == current_user.id)
+        .order_by(Order.id.desc())
+        .limit(25)
+        .all()
+    )
+    return [{"id": row.id, "order_number": f"ORD-{row.id}", "status": row.status} for row in rows]
 
 @router.get("/{order_id}/tracking", response_model=DeliveryTrackingResponse)
 def get_delivery_tracking(
@@ -429,6 +461,7 @@ def get_driver_assigned_orders(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Driver access required")
     return (
         db.query(Order)
+        .options(selectinload(Order.items))
         .filter(
             Order.driver_user_id == current_user.id,
             Order.status == OrderStatus.OUT_FOR_DELIVERY.value,
@@ -473,6 +506,8 @@ def update_driver_location(
     }
     realtime_hub.publish("orders", event)
     realtime_hub.publish(f"order:{order.id}", event)
+    if order.user_id:
+        realtime_hub.publish(f"user:{order.user_id}", event)
     return {"order_id": order.id, "updated_at": order.driver_location_updated_at}
 
 @router.post("/{order_id}/driver/deliver", response_model=OrderResponse)
@@ -564,7 +599,12 @@ def get_all_orders_admin(
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Admin / POS cashier views all orders."""
-    return db.query(Order).order_by(Order.created_at.desc()).all()
+    return (
+        db.query(Order)
+        .options(selectinload(Order.items))
+        .order_by(Order.created_at.desc())
+        .all()
+    )
 
 @router.put("/{order_id}/status", response_model=OrderResponse)
 def update_order_status(

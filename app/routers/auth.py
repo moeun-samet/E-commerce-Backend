@@ -7,6 +7,7 @@ from app.core.cache import cache_get, cache_set, invalidate_user_cache
 from app.core.database import get_db
 from app.core.security import create_access_token, decode_access_token, verify_password, get_password_hash
 from app.models.user import User, UserRole
+from app.models.order import Order
 from app.models.activity_log import LoginActivityLog
 from app.schemas.auth import (
     GoogleLoginRequest,
@@ -21,6 +22,7 @@ from app.schemas.auth import (
 )
 from app.services.auth_service import verify_google_token
 from app.services.telegram_security_service import (
+    ban_attacker_ip,
     check_login_blocked,
     check_rate_limit,
     clear_failed_logins,
@@ -34,7 +36,24 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 security = HTTPBearer(auto_error=True)
 
+
+def _record_jwt_tamper(request: Request, db: Session, reason: str) -> None:
+    """Count repeated invalid/revoked Bearer tokens per IP and auto-ban scanners."""
+    client_ip = extract_trusted_client_ip(request)
+    if check_rate_limit("jwt_tamper", client_ip, max_hits=10, window_seconds=60):
+        user_agent = (request.headers.get("user-agent") or "")[:160]
+        ban_attacker_ip(
+            client_ip,
+            reason=reason,
+            path=request.url.path,
+            user_agent=user_agent,
+            duration_seconds=86400,
+            db=db,
+        )
+
+
 def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ) -> User:
@@ -42,6 +61,7 @@ def get_current_user(
     token = credentials.credentials
     payload = decode_access_token(token)
     if not payload or "sub" not in payload:
+        _record_jwt_tamper(request, db, "Repeated invalid/forged JWT Bearer tokens (10+/min)")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token is invalid or expired"
@@ -49,6 +69,7 @@ def get_current_user(
     try:
         user_id = int(payload["sub"])
     except (TypeError, ValueError) as exc:
+        _record_jwt_tamper(request, db, "Malformed JWT subject claim (10+/min)")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token subject is invalid",
@@ -58,6 +79,7 @@ def get_current_user(
     if user is None:
         db_user = db.query(User).filter(User.id == user_id).first()
         if not db_user:
+            _record_jwt_tamper(request, db, "Repeated JWT probing for nonexistent user IDs")
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
         user = SimpleNamespace(
             id=db_user.id,
@@ -78,6 +100,7 @@ def get_current_user(
     raw_tv = payload.get("tv", 1) if isinstance(payload, dict) else 1
     token_tv = 1 if raw_tv is None else int(raw_tv)
     if token_tv != int(user.token_version or 1):
+        _record_jwt_tamper(request, db, "Repeated replayed/revoked JWT session tokens (10+/min)")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session expired or revoked. Please log in again.",
@@ -658,6 +681,16 @@ def delete_user(
     auto_reloaded = protect_or_archive_delete(db, "user", target_user, current_user.email)
     if auto_reloaded:
         return {"message": f"Anti-Delete Guard active: User #{user_id} was auto-reloaded and preserved!"}
+
+    has_orders = db.query(Order.id).filter(Order.user_id == user_id).first() is not None
+    if has_orders:
+        target_user.is_active = False
+        target_user.token_version = int(target_user.token_version or 1) + 1
+        db.commit()
+        invalidate_user_cache(user_id)
+        return {
+            "message": f"User #{user_id} ({deleted_email}) has historical orders, so account was safely deactivated and order history preserved."
+        }
 
     db.delete(target_user)
     db.commit()

@@ -127,8 +127,16 @@ def _restore_payload(db: Session, backup: DeletedBackup) -> str:
     if etype == "product":
         existing = db.query(Product).filter(Product.name == data["name"]).first()
         if existing:
+            if data.get("barcode"):
+                bc_clash = db.query(Product).filter(
+                    Product.barcode == data["barcode"],
+                    Product.id != existing.id,
+                ).first()
+                if bc_clash:
+                    data["barcode"] = f"{data['barcode']}-restored-{backup.id}"
             for k, v in data.items():
-                setattr(existing, k, v)
+                if hasattr(existing, k):
+                    setattr(existing, k, v)
         else:
             if data.get("barcode"):
                 bc_clash = db.query(Product).filter(Product.barcode == data["barcode"]).first()
@@ -137,21 +145,54 @@ def _restore_payload(db: Session, backup: DeletedBackup) -> str:
             db.add(Product(**data))
     elif etype == "category":
         existing = db.query(Category).filter(Category.name == data["name"]).first()
-        if not existing:
+        if existing:
+            if data.get("slug"):
+                slug_clash = db.query(Category).filter(
+                    Category.slug == data["slug"],
+                    Category.id != existing.id,
+                ).first()
+                if slug_clash:
+                    data["slug"] = f"{data['slug']}-{backup.id}"
+            for k, v in data.items():
+                if hasattr(existing, k):
+                    setattr(existing, k, v)
+        else:
             slug_clash = db.query(Category).filter(Category.slug == data["slug"]).first()
             if slug_clash:
                 data["slug"] = f"{data['slug']}-{backup.id}"
             db.add(Category(**data))
     elif etype == "branch":
         existing = db.query(Branch).filter(Branch.name == data["name"]).first()
-        if not existing:
+        if existing:
+            if data.get("code"):
+                code_clash = db.query(Branch).filter(
+                    Branch.code == data["code"],
+                    Branch.id != existing.id,
+                ).first()
+                if code_clash:
+                    data["code"] = f"{data['code']}-{backup.id}"
+            for k, v in data.items():
+                if hasattr(existing, k):
+                    setattr(existing, k, v)
+        else:
             code_clash = db.query(Branch).filter(Branch.code == data["code"]).first()
             if code_clash:
                 data["code"] = f"{data['code']}-{backup.id}"
             db.add(Branch(**data))
     elif etype == "user":
         existing = db.query(User).filter(User.email == data["email"]).first()
-        if not existing:
+        if existing:
+            if data.get("google_id"):
+                gid_clash = db.query(User).filter(
+                    User.google_id == data["google_id"],
+                    User.id != existing.id,
+                ).first()
+                if gid_clash:
+                    data["google_id"] = None
+            for k, v in data.items():
+                if hasattr(existing, k):
+                    setattr(existing, k, v)
+        else:
             if data.get("google_id"):
                 gid_clash = db.query(User).filter(User.google_id == data["google_id"]).first()
                 if gid_clash:
@@ -200,8 +241,13 @@ def restore_all_backups(db: Session, restored_by: str) -> int:
 
     count = 0
     for backup in pending:
-        _restore_payload(db, backup)
-        count += 1
+        try:
+            with db.begin_nested():
+                _restore_payload(db, backup)
+                db.flush()
+            count += 1
+        except Exception as exc:
+            print(f"⚠️ Skipped corrupted/conflicting backup #{backup.id} ({backup.entity_type}): {exc}")
 
     if count > 0:
         db.commit()

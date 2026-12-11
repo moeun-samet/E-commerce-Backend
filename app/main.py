@@ -1,6 +1,8 @@
 import atexit
 from contextlib import asynccontextmanager
+import os
 import threading
+from urllib.parse import unquote
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -19,8 +21,14 @@ from app.routers import (
     storage_router,
     security_router
 )
+from app.core.security import decode_access_token
 from app.services.seed_data import migrate_and_seed
 from app.services.telegram_security_service import (
+    ban_attacker_ip,
+    check_rate_limit,
+    extract_trusted_client_ip,
+    is_ip_banned,
+    is_malicious_scanner_ua,
     send_security_alert,
     send_security_alert_sync,
 )
@@ -92,62 +100,189 @@ async def lifespan(app_instance: FastAPI):
 
 
 _is_production = settings.ENVIRONMENT.strip().lower() == "production"
+_hide_public_docs = _is_production or bool(os.getenv("RENDER"))
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
     description="Omni POS and delivery API with authenticated real-time order events.",
-    docs_url=None if _is_production else "/docs",
-    redoc_url=None if _is_production else "/redoc",
-    openapi_url=None if _is_production else "/openapi.json",
+    docs_url=None if _hide_public_docs else "/docs",
+    redoc_url=None if _hide_public_docs else "/redoc",
+    openapi_url=None if _hide_public_docs else "/openapi.json",
     lifespan=lifespan,
 )
 
 _HONEYPOT_PATHS = (
     "/.env",
     "/.git",
+    "/.aws",
+    "/.ssh",
     "/wp-admin",
-    "/wp-login.php",
+    "/wp-login",
+    "/wp-content",
     "/phpmyadmin",
+    "/pma",
     "/config.php",
     "/xmlrpc.php",
     "/admin.php",
     "/shell.php",
+    "/actuator",
+    "/cgi-bin",
+    "/etc/passwd",
+    "/server-status",
+    "/.well-known/security",
+    "/.htaccess",
+    "/.htpasswd",
+)
+
+_EXPLOIT_SIGNATURES = (
+    "../",
+    "..\\",
+    "<script",
+    "union select",
+    "union+select",
+    "etc/passwd",
+    "eval(",
+    "base64_decode",
+    "${jndi:",
 )
 
 
-def _apply_security_headers(response):
+def _apply_security_headers(response, path_lower: str = ""):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(self), camera=(), microphone=()"
+    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if "/auth/" in path_lower or "/security-settings" in path_lower:
+        response.headers["Cache-Control"] = "no-store"
     return response
+
+
+def _has_admin_recovery_token(request: Request, db) -> bool:
+    auth_header = request.headers.get("authorization") or ""
+    if not auth_header.lower().startswith("bearer "):
+        return False
+    token = auth_header[7:].strip()
+    payload = decode_access_token(token)
+    if not payload or "sub" not in payload:
+        return False
+    try:
+        uid = int(payload["sub"])
+    except (TypeError, ValueError):
+        return False
+    from app.models.user import User, UserRole
+
+    u = db.query(User).filter(User.id == uid).first()
+    if not u or not u.is_active or u.role != UserRole.ADMIN.value:
+        return False
+    raw_tv = payload.get("tv", 1)
+    token_tv = 1 if raw_tv is None else int(raw_tv)
+    return token_tv == int(u.token_version or 1)
 
 
 @app.middleware("http")
 async def security_guard_middleware(request: Request, call_next):
-    path_lower = request.url.path.lower()
-    if any(path_lower.startswith(hp) or hp in path_lower for hp in _HONEYPOT_PATHS):
-        forwarded = request.headers.get("x-forwarded-for")
-        client_ip = (
-            forwarded.split(",")[0].strip()
-            if forwarded
-            else (request.client.host if request.client else "unknown")
-        )
-        send_security_alert(
-            "🕵️ Honeypot Exploit Scanner Detected",
-            {
-                "IP Address": client_ip,
-                "Path Probed": request.url.path,
-                "Method": request.method,
-                "User-Agent": (request.headers.get("user-agent") or "")[:120],
-            },
-        )
+    path_lower = unquote(request.url.path or "").lower()
+    query_lower = unquote(request.url.query or "").lower()
+    user_agent = (request.headers.get("user-agent") or "")[:160]
+    client_ip = extract_trusted_client_ip(request)
+
+    if request.method.upper() in ("TRACE", "TRACK"):
         return _apply_security_headers(
-            JSONResponse(status_code=404, content={"detail": "Not found"})
+            JSONResponse(status_code=405, content={"detail": "Method not allowed"}),
+            path_lower,
+        )
+
+    is_unban_route = path_lower.startswith(f"{settings.API_V1_STR.lower()}/security-settings/blocked-ips")
+    with SessionLocal() as sec_db:
+        if not (is_unban_route and _has_admin_recovery_token(request, sec_db)):
+            ban_info = is_ip_banned(client_ip, db=sec_db)
+            if ban_info:
+                reason, rem_secs = ban_info
+                return _apply_security_headers(
+                    JSONResponse(
+                        status_code=403,
+                        content={
+                            "detail": f"Access denied: your IP is blocked ({reason}). Retry in {rem_secs}s.",
+                        },
+                    ),
+                    path_lower,
+                )
+
+            scanner_sig = is_malicious_scanner_ua(user_agent)
+            if scanner_sig:
+                ban_attacker_ip(
+                    client_ip,
+                    reason=f"Automated exploit scanner ({scanner_sig})",
+                    path=request.url.path,
+                    user_agent=user_agent,
+                    duration_seconds=86400,
+                    db=sec_db,
+                )
+                return _apply_security_headers(
+                    JSONResponse(status_code=403, content={"detail": "Access denied"}),
+                    path_lower,
+                )
+
+            is_honeypot = any(hp in path_lower for hp in _HONEYPOT_PATHS)
+            is_exploit_payload = any(
+                sig in path_lower or sig in query_lower for sig in _EXPLOIT_SIGNATURES
+            )
+            if is_honeypot or is_exploit_payload:
+                ban_attacker_ip(
+                    client_ip,
+                    reason="Honeypot or exploit payload probe",
+                    path=request.url.path,
+                    user_agent=user_agent,
+                    duration_seconds=86400,
+                    db=sec_db,
+                )
+                return _apply_security_headers(
+                    JSONResponse(status_code=403, content={"detail": "Access denied"}),
+                    path_lower,
+                )
+
+    flood_retry = check_rate_limit("global_ip", client_ip, max_hits=180, window_seconds=60)
+    if flood_retry:
+        # Escalate to 1h ban on extreme flood (300+ req/min)
+        if check_rate_limit("global_ip_severe", client_ip, max_hits=300, window_seconds=60):
+            with SessionLocal() as sec_db:
+                ban_attacker_ip(
+                    client_ip,
+                    reason="Severe HTTP flood / DoS attempt",
+                    path=request.url.path,
+                    user_agent=user_agent,
+                    duration_seconds=3600,
+                    db=sec_db,
+                )
+        return _apply_security_headers(
+            JSONResponse(
+                status_code=429,
+                content={"detail": f"Rate limit exceeded. Slow down ({flood_retry}s)."},
+            ),
+            path_lower,
         )
 
     response = await call_next(request)
-    return _apply_security_headers(response)
+
+    if response.status_code == 404 and path_lower.startswith("/api/"):
+        if check_rate_limit("404_probe", client_ip, max_hits=12, window_seconds=60):
+            with SessionLocal() as sec_db:
+                ban_attacker_ip(
+                    client_ip,
+                    reason="Directory brute-force (12+ 404 probes/min)",
+                    path=request.url.path,
+                    user_agent=user_agent,
+                    duration_seconds=86400,
+                    db=sec_db,
+                )
+            return _apply_security_headers(
+                JSONResponse(status_code=403, content={"detail": "Access denied"}),
+                path_lower,
+            )
+
+    return _apply_security_headers(response, path_lower)
 
 
 @app.exception_handler(Exception)

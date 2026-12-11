@@ -1,4 +1,5 @@
 import html
+import ipaddress
 import os
 import threading
 import time
@@ -12,6 +13,72 @@ _LOCK = threading.Lock()
 _FAILED_ATTEMPTS: Dict[str, List[float]] = defaultdict(list)
 _BLOCKED_UNTIL: Dict[str, float] = {}
 _RATE_BUCKETS: Dict[str, List[float]] = defaultdict(list)
+# Maps ip -> (expires_epoch, reason)
+_BANNED_IPS: Dict[str, Tuple[float, str]] = {}
+_UNBANNED_CACHE_SYNCED_AT = 0.0
+
+SCANNER_UA_SIGNATURES = (
+    "dirbuster",
+    "feroxbuster",
+    "gobuster",
+    "ffuf",
+    "wfuzz",
+    "sqlmap",
+    "nikto",
+    "nmap",
+    "masscan",
+    "nuclei",
+    "hydra",
+    "wpscan",
+    "acunetix",
+    "nessus",
+    "openvas",
+    "zgrab",
+    "havij",
+    "commix",
+    "dirsearch",
+    "burpsuite",
+    "owasp",
+)
+
+
+def _is_public_ip(raw_ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(raw_ip)
+        return not (addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved)
+    except ValueError:
+        return False
+
+
+def extract_trusted_client_ip(request) -> str:
+    """Extract client IP without trusting spoofed leftmost X-Forwarded-For values."""
+    for header in ("cf-connecting-ip", "true-client-ip", "x-real-ip"):
+        val = (request.headers.get(header) or "").strip()
+        if val:
+            return val
+    forwarded = (request.headers.get("x-forwarded-for") or "").strip()
+    if forwarded:
+        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+        if len(parts) == 1:
+            return parts[0]
+        # Behind Render / cloud proxy, proxy appends the real peer IP on the right
+        for candidate in reversed(parts):
+            if _is_public_ip(candidate):
+                return candidate
+        return parts[-1]
+    if getattr(request, "client", None) and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def is_malicious_scanner_ua(user_agent: str) -> Optional[str]:
+    ua_lower = (user_agent or "").lower()
+    if not ua_lower:
+        return None
+    for sig in SCANNER_UA_SIGNATURES:
+        if sig in ua_lower:
+            return sig
+    return None
 
 _CONFIG_CACHE: Dict[str, object] = {
     "token": "",
@@ -152,6 +219,13 @@ def check_rate_limit(bucket: str, key: str, max_hits: int, window_seconds: int) 
     now = time.time()
     full_key = f"{bucket}:{key}"
     with _LOCK:
+        if len(_RATE_BUCKETS) > 5000:
+            stale = [
+                k for k, v in _RATE_BUCKETS.items()
+                if not v or (now - v[-1]) > max(window_seconds, 900)
+            ]
+            for k in stale:
+                _RATE_BUCKETS.pop(k, None)
         recent = [t for t in _RATE_BUCKETS[full_key] if now - t <= window_seconds]
         if len(recent) >= max_hits:
             _RATE_BUCKETS[full_key] = recent
@@ -160,6 +234,206 @@ def check_rate_limit(bucket: str, key: str, max_hits: int, window_seconds: int) 
         recent.append(now)
         _RATE_BUCKETS[full_key] = recent
     return None
+
+
+def _sync_bans_from_db_if_needed(db) -> None:
+    global _UNBANNED_CACHE_SYNCED_AT
+    now = time.time()
+    if db is None:
+        return
+    with _LOCK:
+        if now - _UNBANNED_CACHE_SYNCED_AT < 60.0:
+            return
+        _UNBANNED_CACHE_SYNCED_AT = now
+    try:
+        from app.models.blocked_ip import BlockedIP
+
+        now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+        rows = db.query(BlockedIP).filter(BlockedIP.blocked_until > now_dt).all()
+        with _LOCK:
+            for row in rows:
+                until_dt = row.blocked_until
+                if until_dt.tzinfo is None:
+                    until_dt = until_dt.replace(tzinfo=timezone.utc)
+                _BANNED_IPS[row.ip_address] = (until_dt.timestamp(), row.reason)
+    except Exception:
+        pass
+
+
+def is_ip_banned(ip: str, db=None) -> Optional[Tuple[str, int]]:
+    """Return (reason, remaining_seconds) if IP is currently auto-banned."""
+    if not ip or ip == "unknown":
+        return None
+    _sync_bans_from_db_if_needed(db)
+    now = time.time()
+    with _LOCK:
+        entry = _BANNED_IPS.get(ip)
+        if entry:
+            until, reason = entry
+            if until > now:
+                return reason, max(1, int(until - now))
+            _BANNED_IPS.pop(ip, None)
+
+    if db is not None:
+        try:
+            from app.models.blocked_ip import BlockedIP
+
+            row = db.query(BlockedIP).filter(BlockedIP.ip_address == ip).first()
+            if row and row.blocked_until:
+                until_dt = row.blocked_until
+                if until_dt.tzinfo is None:
+                    until_dt = until_dt.replace(tzinfo=timezone.utc)
+                rem = int(until_dt.timestamp() - now)
+                if rem > 0:
+                    with _LOCK:
+                        _BANNED_IPS[ip] = (until_dt.timestamp(), row.reason)
+                    return row.reason, rem
+        except Exception:
+            pass
+    return None
+
+
+def ban_attacker_ip(
+    ip: str,
+    reason: str,
+    path: str = "",
+    user_agent: str = "",
+    duration_seconds: int = 86400,
+    db=None,
+) -> None:
+    """Immediately ban an attacker/scanner IP in memory + DB and notify Telegram."""
+    if not ip or ip in ("unknown", "127.0.0.1", "::1"):
+        return
+    now = time.time()
+    expires_at = now + duration_seconds
+    already_banned = False
+    with _LOCK:
+        prev = _BANNED_IPS.get(ip)
+        if prev and prev[0] > now:
+            already_banned = True
+        _BANNED_IPS[ip] = (expires_at, reason)
+
+    if db is not None:
+        try:
+            from app.models.blocked_ip import BlockedIP
+
+            until_dt = (datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)).replace(tzinfo=None)
+            row = db.query(BlockedIP).filter(BlockedIP.ip_address == ip).first()
+            if row:
+                row.reason = reason
+                row.path_probed = (path or "")[:200]
+                row.user_agent = (user_agent or "")[:200]
+                row.hit_count = int(row.hit_count or 0) + 1
+                if until_dt > row.blocked_until:
+                    row.blocked_until = until_dt
+            else:
+                db.add(
+                    BlockedIP(
+                        ip_address=ip,
+                        reason=reason,
+                        path_probed=(path or "")[:200],
+                        user_agent=(user_agent or "")[:200],
+                        hit_count=1,
+                        blocked_until=until_dt,
+                    )
+                )
+            db.commit()
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+
+    if not already_banned:
+        hours = max(1, duration_seconds // 3600)
+        send_security_alert(
+            f"🚫 ATTACKER IP AUTO-BANNED ({hours}h)",
+            {
+                "IP Address": ip,
+                "Reason": reason,
+                "Path Probed": path[:160],
+                "User-Agent": (user_agent or "")[:120],
+                "Defense": f"All requests from this IP rejected with 403 for {hours}h",
+            },
+        )
+
+
+def unban_ip(ip: Optional[str] = None, db=None) -> int:
+    """Clear a specific banned IP or all banned IPs."""
+    removed = 0
+    with _LOCK:
+        if ip is None:
+            removed = len(_BANNED_IPS)
+            _BANNED_IPS.clear()
+        else:
+            if _BANNED_IPS.pop(ip, None) is not None:
+                removed += 1
+            _BLOCKED_UNTIL.pop(f"ip:{ip}", None)
+            _FAILED_ATTEMPTS.pop(f"ip:{ip}", None)
+
+    if db is not None:
+        try:
+            from app.models.blocked_ip import BlockedIP
+
+            if ip is None:
+                db_removed = db.query(BlockedIP).delete(synchronize_session=False)
+                removed = max(removed, int(db_removed or 0))
+            else:
+                db_removed = (
+                    db.query(BlockedIP)
+                    .filter(BlockedIP.ip_address == ip)
+                    .delete(synchronize_session=False)
+                )
+                removed = max(removed, int(db_removed or 0))
+            db.commit()
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+    return removed
+
+
+def list_banned_ips(db=None) -> List[Dict[str, object]]:
+    """Return active banned IPs for Admin Security panel."""
+    _sync_bans_from_db_if_needed(db)
+    now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+    if db is not None:
+        try:
+            from app.models.blocked_ip import BlockedIP
+
+            rows = (
+                db.query(BlockedIP)
+                .filter(BlockedIP.blocked_until > now_dt)
+                .order_by(BlockedIP.blocked_until.desc())
+                .all()
+            )
+            return [
+                {
+                    "ip_address": r.ip_address,
+                    "reason": r.reason,
+                    "path_probed": r.path_probed,
+                    "user_agent": r.user_agent,
+                    "hit_count": r.hit_count,
+                    "blocked_until": r.blocked_until.isoformat() if r.blocked_until else None,
+                    "created_at": r.created_at.isoformat() if r.created_at else None,
+                }
+                for r in rows
+            ]
+        except Exception:
+            pass
+
+    now = time.time()
+    with _LOCK:
+        return [
+            {
+                "ip_address": k,
+                "reason": reason,
+                "remaining_seconds": int(until - now),
+            }
+            for k, (until, reason) in _BANNED_IPS.items()
+            if until > now
+        ]
 
 
 def check_login_blocked(ip: str, email: str, db=None) -> Optional[int]:
@@ -209,10 +483,13 @@ def check_login_blocked(ip: str, email: str, db=None) -> Optional[int]:
     return None
 
 
-def get_active_block_count() -> int:
+def get_active_block_count(db=None) -> int:
+    _sync_bans_from_db_if_needed(db)
     now = time.time()
     with _LOCK:
-        return sum(1 for until in _BLOCKED_UNTIL.values() if until > now)
+        login_blocks = sum(1 for until in _BLOCKED_UNTIL.values() if until > now)
+        ip_bans = sum(1 for until, _ in _BANNED_IPS.values() if until > now)
+        return login_blocks + ip_bans
 
 
 def record_failed_login(

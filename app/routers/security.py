@@ -16,8 +16,10 @@ from app.services.telegram_security_service import (
     detect_latest_chat_id,
     get_active_block_count,
     invalidate_security_config_cache,
+    list_banned_ips,
     send_security_alert,
     send_telegram_raw,
+    unban_ip,
 )
 
 router = APIRouter(prefix="/security-settings", tags=["Security Settings"])
@@ -80,7 +82,7 @@ def _serialize_security(db: Session) -> dict:
         "alerts_enabled": bool(effective_enabled),
         "auto_reload_deleted_data": bool(row.auto_reload_deleted_data),
         "pending_backups": pending_backups,
-        "active_blocks": get_active_block_count(),
+        "active_blocks": get_active_block_count(db),
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
 
@@ -277,3 +279,33 @@ def restore_deleted_backup_item(
             "restored_at": backup.restored_at.isoformat() if backup.restored_at else None,
         },
     }
+
+
+@router.get("/blocked-ips")
+def get_blocked_ips_list(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_admin(current_user)
+    return list_banned_ips(db=db)
+
+
+@router.delete("/blocked-ips/{ip_address}")
+def unban_single_ip(
+    ip_address: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_admin(current_user)
+    removed = unban_ip(ip_address.strip(), db=db)
+    return {"message": f"Unbanned {ip_address}", "removed": removed}
+
+
+@router.post("/blocked-ips/clear")
+def clear_all_banned_ips(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_admin(current_user)
+    removed = unban_ip(None, db=db)
+    return {"message": "Cleared all banned IPs", "removed": removed}

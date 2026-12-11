@@ -24,6 +24,7 @@ from app.services.telegram_security_service import (
     check_login_blocked,
     check_rate_limit,
     clear_failed_logins,
+    extract_trusted_client_ip,
     record_failed_login,
     send_security_alert,
 )
@@ -208,12 +209,7 @@ def ensure_active_admin_remains(db: Session, target_user: User) -> None:
         )
 
 def _extract_client_ip(http_request: Request) -> str:
-    forwarded_for = http_request.headers.get("x-forwarded-for")
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
-    if http_request.client and http_request.client.host:
-        return http_request.client.host
-    return "unknown"
+    return extract_trusted_client_ip(http_request)
 
 
 def _record_login_activity(

@@ -8,6 +8,7 @@ from app.models.storage_setting import StorageSetting
 from app.models.security_setting import SecuritySetting
 from app.models.deleted_backup import DeletedBackup
 from app.models.discount_card import DiscountCard
+from app.models.blocked_ip import BlockedIP
 
 __all__ = [
     "User",
@@ -24,4 +25,5 @@ __all__ = [
     "SecuritySetting",
     "DeletedBackup",
     "DiscountCard",
+    "BlockedIP",
 ]

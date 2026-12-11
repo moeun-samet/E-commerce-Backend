@@ -104,6 +104,8 @@ def update_security_settings(
 ):
     _require_admin(current_user)
     row = _get_or_create_setting(db)
+    prev_auto_reload = bool(row.auto_reload_deleted_data)
+    prev_alerts = bool(row.alerts_enabled)
 
     if payload.telegram_bot_token is not None:
         cleaned_token = payload.telegram_bot_token.strip()
@@ -116,6 +118,29 @@ def update_security_settings(
 
     db.commit()
     db.refresh(row)
+
+    # Emit critical tamper alert BEFORE invalidating cache if alerts or anti-delete guard were turned off
+    if prev_alerts and not bool(row.alerts_enabled):
+        token, chat_id, _ = _get_telegram_config()
+        if token and chat_id:
+            send_telegram_raw(
+                token,
+                chat_id,
+                "⚠️ CRITICAL: Telegram Security Alerts Disabled!",
+                {
+                    "Changed By": current_user.email,
+                    "Auto-Reload Guard": "ON" if row.auto_reload_deleted_data else "OFF",
+                },
+            )
+    elif prev_auto_reload and not bool(row.auto_reload_deleted_data):
+        send_security_alert(
+            "⚠️ CRITICAL: Anti-Delete Guard Disabled!",
+            {
+                "Changed By": current_user.email,
+                "Status": "auto_reload_deleted_data switched to OFF",
+            },
+        )
+
     invalidate_security_config_cache()
     return _serialize_security(db)
 

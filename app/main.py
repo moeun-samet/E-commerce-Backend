@@ -21,7 +21,9 @@ from app.routers import (
     storage_router,
     security_router
 )
+from app.core.cache import invalidate_user_cache
 from app.core.security import decode_access_token
+from app.models.user import User
 from app.services.seed_data import migrate_and_seed
 from app.services.telegram_security_service import (
     ban_attacker_ip,
@@ -242,6 +244,46 @@ async def security_guard_middleware(request: Request, call_next):
                     JSONResponse(status_code=403, content={"detail": "Access denied"}),
                     path_lower,
                 )
+
+            # Mass-Delete Guard: 6+ DELETE calls on core entities within 60s revokes session & blocks IP
+            if request.method.upper() == "DELETE" and any(
+                path_lower.startswith(f"{settings.API_V1_STR.lower()}{prefix}")
+                for prefix in ("/products/", "/categories/", "/branches/", "/auth/users/")
+            ):
+                auth_header = request.headers.get("authorization") or ""
+                caller_uid = None
+                if auth_header.lower().startswith("bearer "):
+                    payload = decode_access_token(auth_header[7:].strip())
+                    if payload and payload.get("sub"):
+                        try:
+                            caller_uid = int(payload["sub"])
+                        except (TypeError, ValueError):
+                            caller_uid = None
+                burst_key = f"user:{caller_uid}" if caller_uid else f"ip:{client_ip}"
+                if check_rate_limit("mass_delete", burst_key, max_hits=5, window_seconds=60):
+                    revoked_email = "unauthenticated"
+                    if caller_uid:
+                        compromised = sec_db.query(User).filter(User.id == caller_uid).first()
+                        if compromised:
+                            compromised.token_version = int(compromised.token_version or 1) + 1
+                            revoked_email = compromised.email
+                            sec_db.commit()
+                            invalidate_user_cache(caller_uid)
+                    ban_attacker_ip(
+                        client_ip,
+                        reason=f"Mass-Delete Guard triggered (6+ DELETE/min by {revoked_email})",
+                        path=request.url.path,
+                        user_agent=user_agent,
+                        duration_seconds=3600,
+                        db=sec_db,
+                    )
+                    return _apply_security_headers(
+                        JSONResponse(
+                            status_code=403,
+                            content={"detail": "Mass-Delete Guard triggered: session revoked and IP blocked."},
+                        ),
+                        path_lower,
+                    )
 
     flood_retry = check_rate_limit("global_ip", client_ip, max_hits=180, window_seconds=60)
     if flood_retry:

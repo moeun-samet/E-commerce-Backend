@@ -354,6 +354,7 @@ app.add_middleware(
                 if origin.strip()
             ),
             "https://e-commerce-frontend-nine-lime.vercel.app",
+            "https://multilshop.vercel.app",
         }
     ),
     allow_credentials=False,

@@ -133,7 +133,7 @@ def reverse_geocode_gps(lat: float, lng: float) -> Optional[str]:
                 "format": "jsonv2",
                 "lat": f"{lat:.6f}",
                 "lon": f"{lng:.6f}",
-                "zoom": 14,
+                "zoom": 18,
                 "addressdetails": 1,
             },
             headers={
@@ -142,32 +142,58 @@ def reverse_geocode_gps(lat: float, lng: float) -> Optional[str]:
             },
             timeout=4,
         )
-        if not resp.ok:
-            return None
-        data = resp.json()
-        addr = data.get("address") or {}
-        parts = []
-        for key in (
-            "suburb",
-            "neighbourhood",
-            "quarter",
-            "city_district",
-            "town",
-            "city",
-            "state",
-            "country",
-        ):
-            val = (addr.get(key) or "").strip()
-            if val and val not in parts:
-                parts.append(val)
-            if len(parts) >= 3:
-                break
-        if parts:
-            return ", ".join(parts)
-        display_name = (data.get("display_name") or "").strip()
-        return display_name[:120] if display_name else None
+        if resp.ok:
+            data = resp.json()
+            addr = data.get("address") or {}
+            parts = []
+            for key in (
+                "road",
+                "neighbourhood",
+                "quarter",
+                "suburb",
+                "village",
+                "town",
+                "city_district",
+                "city",
+                "state",
+                "country",
+            ):
+                val = (addr.get(key) or "").strip()
+                if val and val not in parts:
+                    parts.append(val)
+                if len(parts) >= 4:
+                    break
+            if parts:
+                return ", ".join(parts)
+            display_name = (data.get("display_name") or "").strip()
+            if display_name:
+                return display_name[:140]
     except Exception:
-        return None
+        pass
+
+    # Fallback reverse-geocoder if Nominatim rate-limits cloud IPs
+    try:
+        resp = requests.get(
+            "https://api.bigdatacloud.net/data/reverse-geocode-client",
+            params={
+                "latitude": f"{lat:.6f}",
+                "longitude": f"{lng:.6f}",
+                "localityLanguage": "en",
+            },
+            timeout=4,
+        )
+        if resp.ok:
+            data = resp.json()
+            parts = []
+            for key in ("locality", "city", "principalSubdivision", "countryName"):
+                val = (data.get(key) or "").strip()
+                if val and val not in parts:
+                    parts.append(val)
+            if parts:
+                return ", ".join(parts)
+    except Exception:
+        pass
+    return None
 
 
 def _timezone_mismatch(device_tz: Optional[str], ip_tz: Optional[str]) -> bool:
@@ -219,8 +245,10 @@ def resolve_location_and_vpn(
 
     if gps_lat is not None and gps_lng is not None:
         place = reverse_geocode_gps(gps_lat, gps_lng)
-        location_label = place or f"{gps_lat:.5f}, {gps_lng:.5f}"
-        location_source = "GPS"
+        acc_note = f" (±{int(gps_acc)}m)" if gps_acc is not None and gps_acc > 0 else ""
+        location_label = f"{place or f'{gps_lat:.5f}, {gps_lng:.5f}'}{acc_note}"
+        is_coarse_browser = gps_acc is not None and gps_acc > 1500.0
+        location_source = "Browser Coarse" if is_coarse_browser else "GPS"
         final_lat, final_lng = gps_lat, gps_lng
         if ip_geo and ip_geo.get("lat") is not None and ip_geo.get("lon") is not None:
             try:
@@ -290,7 +318,7 @@ def enrich_activity_log_async(
                 details[f"Current Location ({src})"] = resolved["location_label"]
             if resolved.get("maps_url"):
                 details["Google Maps"] = resolved["maps_url"]
-            if resolved.get("ip_location") and src == "GPS":
+            if resolved.get("ip_location") and src in ("GPS", "Browser Coarse"):
                 details["IP Location"] = resolved["ip_location"]
             if resolved.get("device_timezone"):
                 details["Device Timezone"] = resolved["device_timezone"]

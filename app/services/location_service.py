@@ -70,6 +70,49 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
 
 
+_VPN_ISP_KEYWORDS = (
+    "vpn",
+    "proxy",
+    "nordvpn",
+    "proton",
+    "mullvad",
+    "surfshark",
+    "expressvpn",
+    "cyberghost",
+    "private internet",
+    "windscribe",
+    "tunnelbear",
+    "hide.me",
+    "cloudflare",
+    "warp",
+    "m247",
+    "datacamp",
+    "digitalocean",
+    "amazon",
+    "aws",
+    "google cloud",
+    "microsoft",
+    "azure",
+    "linode",
+    "akamai",
+    "vultr",
+    "ovh",
+    "hetzner",
+    "choopa",
+    "leaseweb",
+    "oracle",
+    "alibaba",
+    "contabo",
+)
+
+
+def _isp_looks_like_vpn(isp: str) -> bool:
+    low = (isp or "").lower()
+    if not low:
+        return False
+    return any(k in low for k in _VPN_ISP_KEYWORDS)
+
+
 def lookup_ip_geo(ip: Optional[str]) -> Optional[Dict[str, object]]:
     if not is_public_ip(ip):
         return None
@@ -78,23 +121,31 @@ def lookup_ip_geo(ip: Optional[str]) -> Optional[Dict[str, object]]:
         resp = requests.get(
             f"http://ip-api.com/json/{clean_ip}",
             params={
-                "fields": "status,country,countryCode,regionName,city,isp,org,lat,lon,timezone,proxy,hosting"
+                "fields": "status,country,countryCode,regionName,city,isp,org,as,lat,lon,timezone,offset,proxy,hosting"
             },
             timeout=4,
         )
         if resp.ok:
             data = resp.json()
             if data.get("status") == "success":
+                isp_str = " / ".join(
+                    p for p in ((data.get("isp") or "").strip(), (data.get("org") or "").strip()) if p
+                )
+                raw_offset_sec = data.get("offset")
+                offset_mins = int(raw_offset_sec // 60) if isinstance(raw_offset_sec, (int, float)) else None
                 return {
                     "city": (data.get("city") or "").strip(),
                     "region": (data.get("regionName") or "").strip(),
                     "country": (data.get("country") or "").strip(),
                     "country_code": (data.get("countryCode") or "").strip(),
-                    "isp": (data.get("isp") or data.get("org") or "").strip(),
+                    "isp": isp_str[:120],
                     "lat": data.get("lat"),
                     "lon": data.get("lon"),
                     "timezone": (data.get("timezone") or "").strip(),
-                    "is_proxy_or_hosting": bool(data.get("proxy") or data.get("hosting")),
+                    "offset_mins": offset_mins,
+                    "is_proxy_or_hosting": bool(
+                        data.get("proxy") or data.get("hosting") or _isp_looks_like_vpn(isp_str)
+                    ),
                 }
     except Exception:
         pass
@@ -107,17 +158,25 @@ def lookup_ip_geo(ip: Optional[str]) -> Optional[Dict[str, object]]:
                 conn = data.get("connection") or {}
                 tz = data.get("timezone") or {}
                 sec = data.get("security") or {}
+                isp_str = (conn.get("isp") or conn.get("org") or "").strip()
+                raw_offset_sec = tz.get("offset")
+                offset_mins = int(raw_offset_sec // 60) if isinstance(raw_offset_sec, (int, float)) else None
                 return {
                     "city": (data.get("city") or "").strip(),
                     "region": (data.get("region") or "").strip(),
                     "country": (data.get("country") or "").strip(),
                     "country_code": (data.get("country_code") or "").strip(),
-                    "isp": (conn.get("isp") or conn.get("org") or "").strip(),
+                    "isp": isp_str[:120],
                     "lat": data.get("latitude"),
                     "lon": data.get("longitude"),
                     "timezone": (tz.get("id") or "").strip(),
+                    "offset_mins": offset_mins,
                     "is_proxy_or_hosting": bool(
-                        sec.get("vpn") or sec.get("proxy") or sec.get("tor") or sec.get("hosting")
+                        sec.get("vpn")
+                        or sec.get("proxy")
+                        or sec.get("tor")
+                        or sec.get("hosting")
+                        or _isp_looks_like_vpn(isp_str)
                     ),
                 }
     except Exception:
@@ -196,23 +255,31 @@ def reverse_geocode_gps(lat: float, lng: float) -> Optional[str]:
     return None
 
 
-def _timezone_mismatch(device_tz: Optional[str], ip_tz: Optional[str]) -> bool:
+def _timezone_mismatch(
+    device_tz: Optional[str],
+    device_offset_mins: Optional[int],
+    ip_tz: Optional[str],
+    ip_offset_mins: Optional[int],
+) -> Optional[str]:
+    if device_offset_mins is not None and ip_offset_mins is not None:
+        if abs(int(device_offset_mins) - int(ip_offset_mins)) >= 30:
+            d_hr = device_offset_mins / 60.0
+            i_hr = ip_offset_mins / 60.0
+            return f"UTC offset mismatch (device UTC{d_hr:+.1f} vs IP UTC{i_hr:+.1f})"
     dtz = (device_tz or "").strip()
     itz = (ip_tz or "").strip()
     if not dtz or not itz:
-        return False
-    # Handle explicit IANA timezone names like "Asia/Phnom_Penh" vs "America/Los_Angeles"
+        return None
     if "/" in dtz and "/" in itz:
-        # Compare region prefix and city; UTC+7 neighbors like Bangkok/Phnom_Penh share region "Asia/"
         d_reg, d_city = dtz.split("/", 1)
         i_reg, i_city = itz.split("/", 1)
         if d_reg != i_reg:
-            return True
+            return f"Timezone mismatch ({dtz} vs IP {itz})"
         if d_city != i_city and d_city == "Phnom_Penh" and i_city not in ("Phnom_Penh", "Bangkok", "Ho_Chi_Minh", "Vientiane"):
-            return True
+            return f"Timezone mismatch ({dtz} vs IP {itz})"
     elif "UTC+07" in dtz and itz and not itz.startswith("Asia/"):
-        return True
-    return False
+        return f"Timezone mismatch ({dtz} vs IP {itz})"
+    return None
 
 
 def resolve_location_and_vpn(
@@ -221,6 +288,7 @@ def resolve_location_and_vpn(
     lng: Optional[float],
     accuracy_m: Optional[float],
     device_timezone: Optional[str],
+    device_utc_offset_mins: Optional[int] = None,
 ) -> Dict[str, object]:
     gps_lat, gps_lng, gps_acc = sanitize_coordinates(lat, lng, accuracy_m)
     tz_clean = (device_timezone or "").strip()[:80] or None
@@ -232,16 +300,23 @@ def resolve_location_and_vpn(
             if ip_geo.get(k):
                 ip_loc_parts.append(str(ip_geo[k]))
     ip_location = ", ".join(ip_loc_parts) if ip_loc_parts else None
-    if ip_geo and ip_geo.get("isp"):
-        isp = str(ip_geo["isp"])
-        ip_location = f"{ip_location} ({isp})" if ip_location else isp
+    isp_name = str(ip_geo.get("isp") or "") if ip_geo else ""
+    if isp_name:
+        ip_location = f"{ip_location} ({isp_name})" if ip_location else isp_name
 
     vpn_detected = bool(ip_geo and ip_geo.get("is_proxy_or_hosting"))
-    vpn_reason = "VPN / Hosting IP" if vpn_detected else None
+    vpn_reason = f"VPN / Hosting IP ({isp_name or 'Proxy'})" if vpn_detected else None
 
-    if ip_geo and _timezone_mismatch(tz_clean, str(ip_geo.get("timezone") or "")):
-        vpn_detected = True
-        vpn_reason = f"Timezone mismatch ({tz_clean} vs IP {ip_geo.get('timezone')})"
+    if ip_geo:
+        tz_reason = _timezone_mismatch(
+            tz_clean,
+            device_utc_offset_mins,
+            str(ip_geo.get("timezone") or ""),
+            ip_geo.get("offset_mins") if isinstance(ip_geo.get("offset_mins"), int) else None,
+        )
+        if tz_reason:
+            vpn_detected = True
+            vpn_reason = tz_reason
 
     if gps_lat is not None and gps_lng is not None:
         place = reverse_geocode_gps(gps_lat, gps_lng)
@@ -275,6 +350,7 @@ def resolve_location_and_vpn(
         "location_label": (location_label or "")[:220] or None,
         "location_source": location_source,
         "ip_location": (ip_location or "")[:220] or None,
+        "isp": isp_name[:120] or None,
         "vpn_detected": vpn_detected,
         "vpn_reason": vpn_reason,
         "device_timezone": tz_clean,
@@ -289,11 +365,15 @@ def enrich_activity_log_async(
     lng: Optional[float],
     accuracy_m: Optional[float],
     device_timezone: Optional[str],
+    device_utc_offset_mins: Optional[int] = None,
     telegram_title: Optional[str] = None,
     telegram_details: Optional[Dict[str, object]] = None,
+    notify_if_vpn_title: Optional[str] = None,
 ) -> None:
     def _worker() -> None:
-        resolved = resolve_location_and_vpn(ip, lat, lng, accuracy_m, device_timezone)
+        resolved = resolve_location_and_vpn(
+            ip, lat, lng, accuracy_m, device_timezone, device_utc_offset_mins
+        )
         if log_id is not None:
             try:
                 with SessionLocal() as db:
@@ -311,7 +391,11 @@ def enrich_activity_log_async(
             except Exception:
                 pass
 
-        if telegram_title:
+        effective_title = telegram_title
+        if not effective_title and notify_if_vpn_title and resolved.get("vpn_detected"):
+            effective_title = notify_if_vpn_title
+
+        if effective_title:
             details = dict(telegram_details or {})
             src = resolved.get("location_source") or "IP"
             if resolved.get("location_label"):
@@ -326,7 +410,55 @@ def enrich_activity_log_async(
                 details["VPN / Proxy"] = f"⚠️ YES ({resolved.get('vpn_reason') or 'Suspected'})"
             else:
                 details["VPN / Proxy"] = "No (Direct)"
-            send_security_alert_sync(telegram_title, details)
+            send_security_alert_sync(effective_title, details)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def enrich_blocked_ip_async(
+    ip: str,
+    reason: str,
+    path: str,
+    user_agent: str,
+    duration_seconds: int,
+    notify_telegram: bool = True,
+) -> None:
+    def _worker() -> None:
+        from app.models.blocked_ip import BlockedIP
+
+        resolved = resolve_location_and_vpn(ip, None, None, None, None, None)
+        try:
+            with SessionLocal() as db:
+                row = db.query(BlockedIP).filter(BlockedIP.ip_address == ip).first()
+                if row:
+                    row.ip_location = resolved.get("location_label") or resolved.get("ip_location")
+                    row.latitude = resolved.get("latitude")
+                    row.longitude = resolved.get("longitude")
+                    row.vpn_detected = bool(resolved.get("vpn_detected"))
+                    row.isp = resolved.get("isp")
+                    db.commit()
+        except Exception:
+            pass
+
+        if notify_telegram:
+            hours = max(1, duration_seconds // 3600)
+            details: Dict[str, object] = {
+                "IP Address": ip,
+                "Reason": reason,
+                "Path Probed": (path or "")[:160],
+                "User-Agent": (user_agent or "")[:120],
+                "Defense": f"All requests rejected with 403 for {hours}h",
+            }
+            if resolved.get("ip_location") or resolved.get("location_label"):
+                details["Attacker Location"] = resolved.get("ip_location") or resolved.get("location_label")
+            if resolved.get("maps_url"):
+                details["Google Maps"] = resolved["maps_url"]
+            details["VPN / Proxy"] = (
+                f"⚠️ YES ({resolved.get('vpn_reason') or 'Suspected'})"
+                if resolved.get("vpn_detected")
+                else "No (Direct)"
+            )
+            send_security_alert_sync(f"🚫 ATTACKER IP AUTO-BANNED ({hours}h)", details)
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -342,6 +474,7 @@ def notify_wake_opener_async(
     lng: Optional[float] = None,
     accuracy_m: Optional[float] = None,
     device_timezone: Optional[str] = None,
+    device_utc_offset_mins: Optional[int] = None,
 ) -> None:
     details: Dict[str, object] = {
         "Opened By": opener_label,
@@ -357,6 +490,7 @@ def notify_wake_opener_async(
         lng=lng,
         accuracy_m=accuracy_m,
         device_timezone=device_timezone,
+        device_utc_offset_mins=device_utc_offset_mins,
         telegram_title="👀 Server Opened / First Request After Wake",
         telegram_details=details,
     )

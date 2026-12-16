@@ -65,6 +65,16 @@ with engine.begin() as conn:
     ):
         if col_sql[0] not in log_cols:
             conn.execute(text(col_sql[1]))
+    blocked_cols = {col["name"] for col in inspect(conn).get_columns("blocked_ips")}
+    for col_sql in (
+        ("ip_location", "ALTER TABLE blocked_ips ADD COLUMN ip_location VARCHAR"),
+        ("latitude", "ALTER TABLE blocked_ips ADD COLUMN latitude DOUBLE PRECISION"),
+        ("longitude", "ALTER TABLE blocked_ips ADD COLUMN longitude DOUBLE PRECISION"),
+        ("vpn_detected", "ALTER TABLE blocked_ips ADD COLUMN vpn_detected BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("isp", "ALTER TABLE blocked_ips ADD COLUMN isp VARCHAR"),
+    ):
+        if col_sql[0] not in blocked_cols:
+            conn.execute(text(col_sql[1]))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_user_created ON orders (user_id, created_at DESC)"))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_status ON orders (status)"))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_order_items_order_id ON order_items (order_id)"))
@@ -241,6 +251,13 @@ async def security_guard_middleware(request: Request, call_next):
                 request.headers.get("x-device-lng"),
                 request.headers.get("x-device-acc"),
             )
+            h_offset = None
+            raw_off = request.headers.get("x-device-offset")
+            if raw_off is not None:
+                try:
+                    h_offset = int(raw_off)
+                except (TypeError, ValueError):
+                    h_offset = None
             notify_wake_opener_async(
                 ip=client_ip,
                 method=request.method.upper(),
@@ -252,6 +269,7 @@ async def security_guard_middleware(request: Request, call_next):
                 lng=h_lng,
                 accuracy_m=h_acc,
                 device_timezone=request.headers.get("x-device-tz"),
+                device_utc_offset_mins=h_offset,
             )
 
     is_unban_route = path_lower.startswith(f"{settings.API_V1_STR.lower()}/security-settings/blocked-ips")

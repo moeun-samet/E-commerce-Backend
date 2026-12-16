@@ -10,6 +10,7 @@ class ClientTelemetryMixin(BaseModel):
     longitude: Optional[float] = None
     location_accuracy_m: Optional[float] = None
     device_timezone: Optional[str] = None
+    device_utc_offset_mins: Optional[int] = None
     location_permission: Optional[str] = None
 
 

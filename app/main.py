@@ -24,6 +24,7 @@ from app.routers import (
 from app.core.cache import invalidate_user_cache
 from app.core.security import decode_access_token
 from app.models.user import User
+from app.services.location_service import notify_wake_opener_async, sanitize_coordinates
 from app.services.seed_data import migrate_and_seed
 from app.services.telegram_security_service import (
     ban_attacker_ip,
@@ -51,6 +52,19 @@ with engine.begin() as conn:
                 "ALTER TABLE security_settings ADD COLUMN auto_reload_deleted_data BOOLEAN NOT NULL DEFAULT FALSE"
             )
         )
+    log_cols = {col["name"] for col in inspect(conn).get_columns("login_activity_logs")}
+    for col_sql in (
+        ("latitude", "ALTER TABLE login_activity_logs ADD COLUMN latitude DOUBLE PRECISION"),
+        ("longitude", "ALTER TABLE login_activity_logs ADD COLUMN longitude DOUBLE PRECISION"),
+        ("location_accuracy_m", "ALTER TABLE login_activity_logs ADD COLUMN location_accuracy_m DOUBLE PRECISION"),
+        ("location_label", "ALTER TABLE login_activity_logs ADD COLUMN location_label VARCHAR"),
+        ("location_source", "ALTER TABLE login_activity_logs ADD COLUMN location_source VARCHAR"),
+        ("ip_location", "ALTER TABLE login_activity_logs ADD COLUMN ip_location VARCHAR"),
+        ("vpn_detected", "ALTER TABLE login_activity_logs ADD COLUMN vpn_detected BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("device_timezone", "ALTER TABLE login_activity_logs ADD COLUMN device_timezone VARCHAR"),
+    ):
+        if col_sql[0] not in log_cols:
+            conn.execute(text(col_sql[1]))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_user_created ON orders (user_id, created_at DESC)"))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_status ON orders (status)"))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_order_items_order_id ON order_items (order_id)"))
@@ -61,6 +75,8 @@ with SessionLocal() as db:
 
 _shutdown_lock = threading.Lock()
 _shutdown_notified = False
+_wake_opener_lock = threading.Lock()
+_awaiting_wake_opener = True
 
 
 def _notify_server_shutdown_once(reason: str = "Render spin-down or restart") -> None:
@@ -84,15 +100,17 @@ atexit.register(_notify_server_shutdown_once, "Process exit / server stopped")
 
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
-    global _shutdown_notified
+    global _shutdown_notified, _awaiting_wake_opener
     with _shutdown_lock:
         _shutdown_notified = False
+    with _wake_opener_lock:
+        _awaiting_wake_opener = True
     send_security_alert(
         "🟢 Server Woke Up / Online",
         {
             "Service": settings.PROJECT_NAME,
             "Environment": settings.ENVIRONMENT,
-            "Status": "Ready to handle requests",
+            "Status": "Ready to handle requests (tracking who opened...)",
         },
     )
     try:
@@ -185,6 +203,7 @@ def _has_admin_recovery_token(request: Request, db) -> bool:
 
 @app.middleware("http")
 async def security_guard_middleware(request: Request, call_next):
+    global _awaiting_wake_opener
     path_lower = unquote(request.url.path or "").lower()
     query_lower = unquote(request.url.query or "").lower()
     user_agent = (request.headers.get("user-agent") or "")[:160]
@@ -195,6 +214,45 @@ async def security_guard_middleware(request: Request, call_next):
             JSONResponse(status_code=405, content={"detail": "Method not allowed"}),
             path_lower,
         )
+
+    # Identify who triggered the first non-preflight user/API request after Server Woke Up
+    if request.method.upper() != "OPTIONS" and not user_agent.lower().startswith(("render/", "go-http-client")):
+        should_report_opener = False
+        if _awaiting_wake_opener:
+            with _wake_opener_lock:
+                if _awaiting_wake_opener:
+                    _awaiting_wake_opener = False
+                    should_report_opener = True
+        if should_report_opener:
+            opener_label = "Visitor / Not Logged In Yet"
+            auth_hdr = request.headers.get("authorization") or ""
+            if auth_hdr.lower().startswith("bearer "):
+                payload = decode_access_token(auth_hdr[7:].strip())
+                if payload and payload.get("sub"):
+                    try:
+                        with SessionLocal() as wake_db:
+                            u = wake_db.query(User).filter(User.id == int(payload["sub"])).first()
+                            if u:
+                                opener_label = f"{u.full_name or u.email} ({u.email}) [{u.role}]"
+                    except Exception:
+                        pass
+            h_lat, h_lng, h_acc = sanitize_coordinates(
+                request.headers.get("x-device-lat"),
+                request.headers.get("x-device-lng"),
+                request.headers.get("x-device-acc"),
+            )
+            notify_wake_opener_async(
+                ip=client_ip,
+                method=request.method.upper(),
+                path=request.url.path,
+                source=(request.headers.get("origin") or request.headers.get("referer") or "Mobile App / Direct")[:120],
+                user_agent=user_agent,
+                opener_label=opener_label,
+                lat=h_lat,
+                lng=h_lng,
+                accuracy_m=h_acc,
+                device_timezone=request.headers.get("x-device-tz"),
+            )
 
     is_unban_route = path_lower.startswith(f"{settings.API_V1_STR.lower()}/security-settings/blocked-ips")
     with SessionLocal() as sec_db:

@@ -5,22 +5,34 @@ from datetime import datetime
 
 StaffRole = Literal["admin", "cashier", "driver", "customer"]
 
-class GoogleLoginRequest(BaseModel):
+class ClientTelemetryMixin(BaseModel):
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    location_accuracy_m: Optional[float] = None
+    device_timezone: Optional[str] = None
+    location_permission: Optional[str] = None
+
+
+class GoogleLoginRequest(ClientTelemetryMixin):
     id_token: str
 
-class LoginRequest(BaseModel):
+class LoginRequest(ClientTelemetryMixin):
     email: str
     password: str
 
-class RegisterRequest(BaseModel):
+class RegisterRequest(ClientTelemetryMixin):
     email: str
     password: str
     full_name: str
     phone: Optional[str] = None
 
-class AdminLoginRequest(BaseModel):
+class AdminLoginRequest(ClientTelemetryMixin):
     email: str
     password: str
+
+
+class SessionOpenRequest(ClientTelemetryMixin):
+    source: Optional[str] = None
 
 class UpdateProfileRequest(BaseModel):
     full_name: Optional[str] = None

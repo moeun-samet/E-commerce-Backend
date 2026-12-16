@@ -14,6 +14,7 @@ from app.schemas.auth import (
     LoginRequest,
     RegisterRequest,
     AdminLoginRequest,
+    SessionOpenRequest,
     UpdateProfileRequest,
     CreateUserRequest,
     UpdateUserRequest,
@@ -21,6 +22,11 @@ from app.schemas.auth import (
     UserResponse
 )
 from app.services.auth_service import verify_google_token
+from app.services.location_service import (
+    build_maps_url,
+    enrich_activity_log_async,
+    sanitize_coordinates,
+)
 from app.services.telegram_security_service import (
     ban_attacker_ip,
     check_login_blocked,
@@ -235,6 +241,26 @@ def _extract_client_ip(http_request: Request) -> str:
     return extract_trusted_client_ip(http_request)
 
 
+def _extract_telemetry(http_request: Request, telemetry=None):
+    lat = getattr(telemetry, "latitude", None) if telemetry is not None else None
+    lng = getattr(telemetry, "longitude", None) if telemetry is not None else None
+    acc = getattr(telemetry, "location_accuracy_m", None) if telemetry is not None else None
+    tz = getattr(telemetry, "device_timezone", None) if telemetry is not None else None
+
+    if lat is None or lng is None:
+        h_lat = http_request.headers.get("x-device-lat")
+        h_lng = http_request.headers.get("x-device-lng")
+        if h_lat and h_lng:
+            lat, lng = h_lat, h_lng
+            if acc is None:
+                acc = http_request.headers.get("x-device-acc")
+    if not tz:
+        tz = http_request.headers.get("x-device-tz")
+    clean_lat, clean_lng, clean_acc = sanitize_coordinates(lat, lng, acc)
+    clean_tz = (str(tz).strip()[:80] if tz else None) or None
+    return clean_lat, clean_lng, clean_acc, clean_tz
+
+
 def _record_login_activity(
     db: Session,
     http_request: Request,
@@ -242,7 +268,13 @@ def _record_login_activity(
     user: Optional[User] = None,
     login_method: str = "password",
     status_value: str = "success",
-) -> None:
+    telemetry=None,
+    telegram_title: Optional[str] = None,
+    telegram_details: Optional[dict] = None,
+) -> Optional[int]:
+    client_ip = _extract_client_ip(http_request)
+    lat, lng, acc, device_tz = _extract_telemetry(http_request, telemetry)
+    log_id = None
     try:
         log = LoginActivityLog(
             user_id=user.id if user else None,
@@ -250,14 +282,35 @@ def _record_login_activity(
             full_name=user.full_name if user else None,
             role=user.role if user else None,
             login_method=login_method,
-            ip_address=_extract_client_ip(http_request),
+            ip_address=client_ip,
             user_agent=(http_request.headers.get("user-agent") or "")[:300] or None,
             status=status_value,
+            latitude=lat,
+            longitude=lng,
+            location_accuracy_m=acc,
+            location_source="GPS" if lat is not None and lng is not None else None,
+            location_label=f"{lat:.5f}, {lng:.5f}" if lat is not None and lng is not None else None,
+            device_timezone=device_tz,
         )
         db.add(log)
         db.commit()
+        db.refresh(log)
+        log_id = log.id
     except Exception:
         db.rollback()
+
+    if log_id is not None or telegram_title:
+        enrich_activity_log_async(
+            log_id=log_id,
+            ip=client_ip,
+            lat=lat,
+            lng=lng,
+            accuracy_m=acc,
+            device_timezone=device_tz,
+            telegram_title=telegram_title,
+            telegram_details=telegram_details,
+        )
+    return log_id
 
 
 @router.post("/login", response_model=AuthResponse)
@@ -300,17 +353,24 @@ def user_login(request: LoginRequest, http_request: Request, db: Session = Depen
         )
     
     clear_failed_logins(client_ip, email_clean)
-    _record_login_activity(db, http_request, email_clean, user, "password", "success")
-    if user.role == UserRole.ADMIN.value:
-        send_security_alert(
-            "🔐 Admin Login Detected",
-            {
-                "Admin Email": user.email,
-                "IP Address": client_ip,
-                "Method": "App / Password Login",
-                "Device": (user_agent or "")[:120],
-            },
-        )
+    alert_title = "🔐 Admin Login Detected" if user.role == UserRole.ADMIN.value else "🔐 User Login Detected"
+    _record_login_activity(
+        db,
+        http_request,
+        email_clean,
+        user,
+        "password",
+        "success",
+        telemetry=request,
+        telegram_title=alert_title,
+        telegram_details={
+            "User": f"{user.full_name or user.email} ({user.email})",
+            "Role": user.role,
+            "IP Address": client_ip,
+            "Method": "App / Password Login",
+            "Device": (user_agent or "")[:120],
+        },
+    )
     access_token = create_access_token(subject=user.id, token_version=user.token_version or 1)
     return AuthResponse(
         access_token=access_token,
@@ -358,6 +418,22 @@ def user_register(request: RegisterRequest, http_request: Request, db: Session =
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
+    _record_login_activity(
+        db,
+        http_request,
+        email_clean,
+        new_user,
+        "register",
+        "success",
+        telemetry=request,
+        telegram_title="🆕 New User Registered & Logged In",
+        telegram_details={
+            "User": f"{new_user.full_name} ({new_user.email})",
+            "Role": new_user.role,
+            "IP Address": client_ip,
+            "Device": (http_request.headers.get("user-agent") or "")[:120],
+        },
+    )
     
     access_token = create_access_token(subject=new_user.id, token_version=new_user.token_version or 1)
     return AuthResponse(
@@ -416,17 +492,24 @@ def admin_login(request: AdminLoginRequest, http_request: Request, db: Session =
         )
     
     clear_failed_logins(client_ip, email_clean)
-    _record_login_activity(db, http_request, email_clean, user, "password", "success")
-    if user.role == UserRole.ADMIN.value:
-        send_security_alert(
-            "🔐 Admin Login Detected",
-            {
-                "Admin Email": user.email,
-                "IP Address": client_ip,
-                "Method": "Web Admin Portal",
-                "Device": (user_agent or "")[:120],
-            },
-        )
+    alert_title = "🔐 Admin Login Detected" if user.role == UserRole.ADMIN.value else "🔐 Staff Login Detected"
+    _record_login_activity(
+        db,
+        http_request,
+        email_clean,
+        user,
+        "password",
+        "success",
+        telemetry=request,
+        telegram_title=alert_title,
+        telegram_details={
+            "User": f"{user.full_name or user.email} ({user.email})",
+            "Role": user.role,
+            "IP Address": client_ip,
+            "Method": "Web Admin Portal",
+            "Device": (user_agent or "")[:120],
+        },
+    )
     access_token = create_access_token(subject=user.id, token_version=user.token_version or 1)
     return AuthResponse(
         access_token=access_token,
@@ -475,16 +558,28 @@ def login_with_google(request: GoogleLoginRequest, http_request: Request, db: Se
         db.commit()
         db.refresh(user)
         
-    _record_login_activity(db, http_request, email, user, "google", "success")
-    if user.role == UserRole.ADMIN.value:
-        send_security_alert(
-            "🔐 Admin Login Detected (Google)",
-            {
-                "Admin Email": user.email,
-                "IP Address": _extract_client_ip(http_request),
-                "Method": "Google OAuth",
-            },
-        )
+    alert_title = (
+        "🔐 Admin Login Detected (Google)"
+        if user.role == UserRole.ADMIN.value
+        else "🔐 User Login Detected (Google)"
+    )
+    _record_login_activity(
+        db,
+        http_request,
+        email,
+        user,
+        "google",
+        "success",
+        telemetry=request,
+        telegram_title=alert_title,
+        telegram_details={
+            "User": f"{user.full_name or user.email} ({user.email})",
+            "Role": user.role,
+            "IP Address": _extract_client_ip(http_request),
+            "Method": "Google OAuth",
+            "Device": (http_request.headers.get("user-agent") or "")[:120],
+        },
+    )
     access_token = create_access_token(subject=user.id, token_version=user.token_version or 1)
     return AuthResponse(
         access_token=access_token,
@@ -592,6 +687,22 @@ def create_user(
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
+    _record_login_activity(
+        db,
+        http_request,
+        email_clean,
+        new_user,
+        "register",
+        "success",
+        telemetry=request,
+        telegram_title="🆕 New User Registered & Logged In",
+        telegram_details={
+            "User": f"{new_user.full_name} ({new_user.email})",
+            "Role": new_user.role,
+            "IP Address": client_ip,
+            "Device": (http_request.headers.get("user-agent") or "")[:120],
+        },
+    )
     return UserResponse.from_orm(new_user)
 
 @router.put("/users/{user_id}", response_model=UserResponse)
@@ -705,6 +816,39 @@ def delete_user(
     return {"message": f"User #{user_id} deleted successfully"}
 
 
+@router.post("/session-open")
+def report_session_open(
+    payload: SessionOpenRequest,
+    http_request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Record when an already-signed-in user opens the App or Web Portal with live GPS telemetry."""
+    client_ip = _extract_client_ip(http_request)
+    if check_rate_limit("session_open", f"{current_user.id}:{client_ip}", max_hits=1, window_seconds=300):
+        return {"recorded": False, "throttled": True}
+
+    source_clean = (payload.source or "App / Web Portal").strip()[:80]
+    _record_login_activity(
+        db,
+        http_request,
+        current_user.email,
+        current_user,
+        "app_open",
+        "success",
+        telemetry=payload,
+        telegram_title="📱 App / Portal Opened",
+        telegram_details={
+            "Opened By": f"{current_user.full_name or current_user.email} ({current_user.email})",
+            "Role": current_user.role,
+            "Source": source_clean,
+            "IP Address": client_ip,
+            "Device": (http_request.headers.get("user-agent") or "")[:120],
+        },
+    )
+    return {"recorded": True}
+
+
 @router.get("/activity-logs")
 def get_login_activity_logs(
     limit: int = 150,
@@ -736,6 +880,15 @@ def get_login_activity_logs(
             "ip_address": log.ip_address,
             "user_agent": log.user_agent,
             "status": log.status,
+            "latitude": log.latitude,
+            "longitude": log.longitude,
+            "location_accuracy_m": log.location_accuracy_m,
+            "location_label": log.location_label,
+            "location_source": log.location_source,
+            "ip_location": log.ip_location,
+            "vpn_detected": bool(log.vpn_detected),
+            "device_timezone": log.device_timezone,
+            "maps_url": build_maps_url(log.latitude, log.longitude),
             "created_at": log.created_at.isoformat() if log.created_at else None,
         }
         for log in logs

@@ -344,18 +344,16 @@ def ban_attacker_ip(
             except Exception:
                 pass
 
-    if not already_banned:
-        hours = max(1, duration_seconds // 3600)
-        send_security_alert(
-            f"🚫 ATTACKER IP AUTO-BANNED ({hours}h)",
-            {
-                "IP Address": ip,
-                "Reason": reason,
-                "Path Probed": path[:160],
-                "User-Agent": (user_agent or "")[:120],
-                "Defense": f"All requests from this IP rejected with 403 for {hours}h",
-            },
-        )
+    from app.services.location_service import enrich_blocked_ip_async
+
+    enrich_blocked_ip_async(
+        ip=ip,
+        reason=reason,
+        path=path,
+        user_agent=user_agent,
+        duration_seconds=duration_seconds,
+        notify_telegram=not already_banned,
+    )
 
 
 def unban_ip(ip: Optional[str] = None, db=None) -> int:
@@ -415,6 +413,16 @@ def list_banned_ips(db=None) -> List[Dict[str, object]]:
                     "path_probed": r.path_probed,
                     "user_agent": r.user_agent,
                     "hit_count": r.hit_count,
+                    "ip_location": r.ip_location,
+                    "latitude": r.latitude,
+                    "longitude": r.longitude,
+                    "vpn_detected": bool(r.vpn_detected),
+                    "isp": r.isp,
+                    "maps_url": (
+                        f"https://www.google.com/maps?q={r.latitude:.6f},{r.longitude:.6f}"
+                        if r.latitude is not None and r.longitude is not None
+                        else None
+                    ),
                     "blocked_until": r.blocked_until.isoformat() if r.blocked_until else None,
                     "created_at": r.created_at.isoformat() if r.created_at else None,
                 }

@@ -246,6 +246,7 @@ def _extract_telemetry(http_request: Request, telemetry=None):
     lng = getattr(telemetry, "longitude", None) if telemetry is not None else None
     acc = getattr(telemetry, "location_accuracy_m", None) if telemetry is not None else None
     tz = getattr(telemetry, "device_timezone", None) if telemetry is not None else None
+    off = getattr(telemetry, "device_utc_offset_mins", None) if telemetry is not None else None
 
     if lat is None or lng is None:
         h_lat = http_request.headers.get("x-device-lat")
@@ -256,9 +257,16 @@ def _extract_telemetry(http_request: Request, telemetry=None):
                 acc = http_request.headers.get("x-device-acc")
     if not tz:
         tz = http_request.headers.get("x-device-tz")
+    if off is None:
+        h_off = http_request.headers.get("x-device-offset")
+        if h_off is not None:
+            try:
+                off = int(h_off)
+            except (TypeError, ValueError):
+                off = None
     clean_lat, clean_lng, clean_acc = sanitize_coordinates(lat, lng, acc)
     clean_tz = (str(tz).strip()[:80] if tz else None) or None
-    return clean_lat, clean_lng, clean_acc, clean_tz
+    return clean_lat, clean_lng, clean_acc, clean_tz, off
 
 
 def _record_login_activity(
@@ -271,9 +279,10 @@ def _record_login_activity(
     telemetry=None,
     telegram_title: Optional[str] = None,
     telegram_details: Optional[dict] = None,
+    notify_if_vpn_title: Optional[str] = None,
 ) -> Optional[int]:
     client_ip = _extract_client_ip(http_request)
-    lat, lng, acc, device_tz = _extract_telemetry(http_request, telemetry)
+    lat, lng, acc, device_tz, device_offset = _extract_telemetry(http_request, telemetry)
     log_id = None
     try:
         log = LoginActivityLog(
@@ -299,7 +308,7 @@ def _record_login_activity(
     except Exception:
         db.rollback()
 
-    if log_id is not None or telegram_title:
+    if log_id is not None or telegram_title or notify_if_vpn_title:
         enrich_activity_log_async(
             log_id=log_id,
             ip=client_ip,
@@ -307,8 +316,10 @@ def _record_login_activity(
             lng=lng,
             accuracy_m=acc,
             device_timezone=device_tz,
+            device_utc_offset_mins=device_offset,
             telegram_title=telegram_title,
             telegram_details=telegram_details,
+            notify_if_vpn_title=notify_if_vpn_title,
         )
     return log_id
 
@@ -329,7 +340,7 @@ def user_login(request: LoginRequest, http_request: Request, db: Session = Depen
     user = db.query(User).filter(User.email.ilike(email_clean)).first()
     
     if not user:
-        _record_login_activity(db, http_request, email_clean, None, "password", "failed")
+        _record_login_activity(db, http_request, email_clean, None, "password", "failed", telemetry=request)
         record_failed_login(client_ip, email_clean, user_agent, "Unknown email")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -337,7 +348,7 @@ def user_login(request: LoginRequest, http_request: Request, db: Session = Depen
         )
     
     if not user.is_active:
-        _record_login_activity(db, http_request, email_clean, user, "password", "blocked")
+        _record_login_activity(db, http_request, email_clean, user, "password", "blocked", telemetry=request)
         record_failed_login(client_ip, email_clean, user_agent, "Deactivated account")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -345,7 +356,7 @@ def user_login(request: LoginRequest, http_request: Request, db: Session = Depen
         )
     
     if not user.hashed_password or not verify_password(request.password, user.hashed_password):
-        _record_login_activity(db, http_request, email_clean, user, "password", "failed")
+        _record_login_activity(db, http_request, email_clean, user, "password", "failed", telemetry=request)
         record_failed_login(client_ip, email_clean, user_agent, "Wrong password")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -353,7 +364,8 @@ def user_login(request: LoginRequest, http_request: Request, db: Session = Depen
         )
     
     clear_failed_logins(client_ip, email_clean)
-    alert_title = "🔐 Admin Login Detected" if user.role == UserRole.ADMIN.value else "🔐 User Login Detected"
+    is_staff_or_admin = user.role in (UserRole.ADMIN.value, UserRole.CASHIER.value, UserRole.DRIVER.value)
+    alert_title = "🔐 Admin Login Detected" if user.role == UserRole.ADMIN.value else ("🔐 Staff Login Detected" if is_staff_or_admin else None)
     _record_login_activity(
         db,
         http_request,
@@ -363,6 +375,7 @@ def user_login(request: LoginRequest, http_request: Request, db: Session = Depen
         "success",
         telemetry=request,
         telegram_title=alert_title,
+        notify_if_vpn_title="⚠️ Customer Login with VPN / Proxy Detected" if not is_staff_or_admin else None,
         telegram_details={
             "User": f"{user.full_name or user.email} ({user.email})",
             "Role": user.role,
@@ -426,7 +439,8 @@ def user_register(request: RegisterRequest, http_request: Request, db: Session =
         "register",
         "success",
         telemetry=request,
-        telegram_title="🆕 New User Registered & Logged In",
+        telegram_title=None,
+        notify_if_vpn_title="⚠️ Customer Signup with VPN / Proxy Detected",
         telegram_details={
             "User": f"{new_user.full_name} ({new_user.email})",
             "Role": new_user.role,
@@ -458,7 +472,7 @@ def admin_login(request: AdminLoginRequest, http_request: Request, db: Session =
     user = db.query(User).filter(User.email.ilike(email_clean)).first()
     
     if not user:
-        _record_login_activity(db, http_request, email_clean, None, "password", "failed")
+        _record_login_activity(db, http_request, email_clean, None, "password", "failed", telemetry=request)
         record_failed_login(client_ip, email_clean, user_agent, "Admin Portal unknown email")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -467,7 +481,7 @@ def admin_login(request: AdminLoginRequest, http_request: Request, db: Session =
     
     # Check if user has permission to access POS / Driver Web Portal
     if user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value, UserRole.DRIVER.value]:
-        _record_login_activity(db, http_request, email_clean, user, "password", "blocked")
+        _record_login_activity(db, http_request, email_clean, user, "password", "blocked", telemetry=request)
         record_failed_login(client_ip, email_clean, user_agent, "Unauthorized customer tried Admin Portal")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -475,7 +489,7 @@ def admin_login(request: AdminLoginRequest, http_request: Request, db: Session =
         )
     
     if not user.is_active:
-        _record_login_activity(db, http_request, email_clean, user, "password", "blocked")
+        _record_login_activity(db, http_request, email_clean, user, "password", "blocked", telemetry=request)
         record_failed_login(client_ip, email_clean, user_agent, "Deactivated staff account")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -484,7 +498,7 @@ def admin_login(request: AdminLoginRequest, http_request: Request, db: Session =
     
     # Verify password
     if not user.hashed_password or not verify_password(request.password, user.hashed_password):
-        _record_login_activity(db, http_request, email_clean, user, "password", "failed")
+        _record_login_activity(db, http_request, email_clean, user, "password", "failed", telemetry=request)
         record_failed_login(client_ip, email_clean, user_agent, "Admin Portal wrong password")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -558,10 +572,11 @@ def login_with_google(request: GoogleLoginRequest, http_request: Request, db: Se
         db.commit()
         db.refresh(user)
         
+    is_staff_or_admin = user.role in (UserRole.ADMIN.value, UserRole.CASHIER.value, UserRole.DRIVER.value)
     alert_title = (
         "🔐 Admin Login Detected (Google)"
         if user.role == UserRole.ADMIN.value
-        else "🔐 User Login Detected (Google)"
+        else ("🔐 Staff Login Detected (Google)" if is_staff_or_admin else None)
     )
     _record_login_activity(
         db,
@@ -572,6 +587,7 @@ def login_with_google(request: GoogleLoginRequest, http_request: Request, db: Se
         "success",
         telemetry=request,
         telegram_title=alert_title,
+        notify_if_vpn_title="⚠️ Customer Google Login with VPN / Proxy" if not is_staff_or_admin else None,
         telegram_details={
             "User": f"{user.full_name or user.email} ({user.email})",
             "Role": user.role,
@@ -695,7 +711,8 @@ def create_user(
         "register",
         "success",
         telemetry=request,
-        telegram_title="🆕 New User Registered & Logged In",
+        telegram_title=None,
+        notify_if_vpn_title="⚠️ Customer Signup with VPN / Proxy Detected",
         telegram_details={
             "User": f"{new_user.full_name} ({new_user.email})",
             "Role": new_user.role,
@@ -830,6 +847,7 @@ def report_session_open(
     if check_rate_limit(bucket_name, f"{current_user.id}:{client_ip}", max_hits=1, window_seconds=300):
         return {"recorded": False, "throttled": True}
 
+    is_staff_or_admin = current_user.role in (UserRole.ADMIN.value, UserRole.CASHIER.value, UserRole.DRIVER.value)
     source_clean = (payload.source or "App / Web Portal").strip()[:80]
     _record_login_activity(
         db,
@@ -839,7 +857,8 @@ def report_session_open(
         "app_open",
         "success",
         telemetry=payload,
-        telegram_title="📱 App / Portal Opened",
+        telegram_title="📱 Staff / Admin Portal Opened" if is_staff_or_admin else None,
+        notify_if_vpn_title="⚠️ App Opened with VPN / Proxy" if not is_staff_or_admin else None,
         telegram_details={
             "Opened By": f"{current_user.full_name or current_user.email} ({current_user.email})",
             "Role": current_user.role,

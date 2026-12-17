@@ -1,12 +1,28 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import ipaddress
 import math
 import threading
+import time
 from typing import Dict, Optional, Tuple
 import requests
+from requests.adapters import HTTPAdapter
 
 from app.core.database import SessionLocal
 from app.models.activity_log import LoginActivityLog
-from app.services.telegram_security_service import send_security_alert_sync
+import app.services.telegram_security_service as tg_svc
+
+_CAMBODIA_TZ = timezone(timedelta(hours=7))
+_GEO_SESSION = requests.Session()
+_GEO_ADAPTER = HTTPAdapter(pool_connections=6, pool_maxsize=12)
+_GEO_SESSION.mount("https://", _GEO_ADAPTER)
+_GEO_SESSION.mount("http://", _GEO_ADAPTER)
+
+_GEO_CACHE_LOCK = threading.Lock()
+_IP_GEO_CACHE: Dict[str, Tuple[float, Optional[Dict[str, object]]]] = {}
+_GEOCODE_CACHE: Dict[str, Tuple[float, Optional[str]]] = {}
+_IP_GEO_TTL = 1800.0
+_GEOCODE_TTL = 3600.0
 
 
 def is_public_ip(raw_ip: Optional[str]) -> bool:
@@ -113,17 +129,62 @@ def _isp_looks_like_vpn(isp: str) -> bool:
     return any(k in low for k in _VPN_ISP_KEYWORDS)
 
 
+def _get_cached_ip_geo(ip: str) -> Tuple[bool, Optional[Dict[str, object]]]:
+    now = time.time()
+    with _GEO_CACHE_LOCK:
+        item = _IP_GEO_CACHE.get(ip)
+        if item and (now - item[0]) < _IP_GEO_TTL:
+            return True, item[1]
+    return False, None
+
+
+def _set_cached_ip_geo(ip: str, val: Optional[Dict[str, object]]) -> None:
+    now = time.time()
+    with _GEO_CACHE_LOCK:
+        if len(_IP_GEO_CACHE) > 1000:
+            _IP_GEO_CACHE.clear()
+        _IP_GEO_CACHE[ip] = (now, val)
+
+
+def _geocode_cache_key(lat: float, lng: float) -> str:
+    return f"{lat:.4f},{lng:.4f}"
+
+
+def _get_cached_geocode(lat: float, lng: float) -> Tuple[bool, Optional[str]]:
+    now = time.time()
+    key = _geocode_cache_key(lat, lng)
+    with _GEO_CACHE_LOCK:
+        item = _GEOCODE_CACHE.get(key)
+        if item and (now - item[0]) < _GEOCODE_TTL:
+            return True, item[1]
+    return False, None
+
+
+def _set_cached_geocode(lat: float, lng: float, val: Optional[str]) -> None:
+    now = time.time()
+    key = _geocode_cache_key(lat, lng)
+    with _GEO_CACHE_LOCK:
+        if len(_GEOCODE_CACHE) > 1000:
+            _GEOCODE_CACHE.clear()
+        _GEOCODE_CACHE[key] = (now, val)
+
+
 def lookup_ip_geo(ip: Optional[str]) -> Optional[Dict[str, object]]:
     if not is_public_ip(ip):
         return None
     clean_ip = ip.strip()
+    hit, cached = _get_cached_ip_geo(clean_ip)
+    if hit:
+        return cached
+
+    result = None
     try:
-        resp = requests.get(
+        resp = _GEO_SESSION.get(
             f"http://ip-api.com/json/{clean_ip}",
             params={
                 "fields": "status,country,countryCode,regionName,city,isp,org,as,lat,lon,timezone,offset,proxy,hosting"
             },
-            timeout=4,
+            timeout=2.2,
         )
         if resp.ok:
             data = resp.json()
@@ -133,7 +194,7 @@ def lookup_ip_geo(ip: Optional[str]) -> Optional[Dict[str, object]]:
                 )
                 raw_offset_sec = data.get("offset")
                 offset_mins = int(raw_offset_sec // 60) if isinstance(raw_offset_sec, (int, float)) else None
-                return {
+                result = {
                     "city": (data.get("city") or "").strip(),
                     "region": (data.get("regionName") or "").strip(),
                     "country": (data.get("country") or "").strip(),
@@ -150,43 +211,52 @@ def lookup_ip_geo(ip: Optional[str]) -> Optional[Dict[str, object]]:
     except Exception:
         pass
 
-    try:
-        resp = requests.get(f"https://ipwho.is/{clean_ip}", timeout=4)
-        if resp.ok:
-            data = resp.json()
-            if data.get("success"):
-                conn = data.get("connection") or {}
-                tz = data.get("timezone") or {}
-                sec = data.get("security") or {}
-                isp_str = (conn.get("isp") or conn.get("org") or "").strip()
-                raw_offset_sec = tz.get("offset")
-                offset_mins = int(raw_offset_sec // 60) if isinstance(raw_offset_sec, (int, float)) else None
-                return {
-                    "city": (data.get("city") or "").strip(),
-                    "region": (data.get("region") or "").strip(),
-                    "country": (data.get("country") or "").strip(),
-                    "country_code": (data.get("country_code") or "").strip(),
-                    "isp": isp_str[:120],
-                    "lat": data.get("latitude"),
-                    "lon": data.get("longitude"),
-                    "timezone": (tz.get("id") or "").strip(),
-                    "offset_mins": offset_mins,
-                    "is_proxy_or_hosting": bool(
-                        sec.get("vpn")
-                        or sec.get("proxy")
-                        or sec.get("tor")
-                        or sec.get("hosting")
-                        or _isp_looks_like_vpn(isp_str)
-                    ),
-                }
-    except Exception:
-        pass
-    return None
+    if result is None:
+        try:
+            resp = _GEO_SESSION.get(f"https://ipwho.is/{clean_ip}", timeout=2.2)
+            if resp.ok:
+                data = resp.json()
+                if data.get("success"):
+                    conn = data.get("connection") or {}
+                    tz = data.get("timezone") or {}
+                    sec = data.get("security") or {}
+                    isp_str = (conn.get("isp") or conn.get("org") or "").strip()
+                    raw_offset_sec = tz.get("offset")
+                    offset_mins = int(raw_offset_sec // 60) if isinstance(raw_offset_sec, (int, float)) else None
+                    result = {
+                        "city": (data.get("city") or "").strip(),
+                        "region": (data.get("region") or "").strip(),
+                        "country": (data.get("country") or "").strip(),
+                        "country_code": (data.get("country_code") or "").strip(),
+                        "isp": isp_str[:120],
+                        "lat": data.get("latitude"),
+                        "lon": data.get("longitude"),
+                        "timezone": (tz.get("id") or "").strip(),
+                        "offset_mins": offset_mins,
+                        "is_proxy_or_hosting": bool(
+                            sec.get("vpn")
+                            or sec.get("proxy")
+                            or sec.get("tor")
+                            or sec.get("hosting")
+                            or _isp_looks_like_vpn(isp_str)
+                        ),
+                    }
+        except Exception:
+            pass
+
+    if result is not None:
+        _set_cached_ip_geo(clean_ip, result)
+    return result
 
 
 def reverse_geocode_gps(lat: float, lng: float) -> Optional[str]:
+    hit, cached = _get_cached_geocode(lat, lng)
+    if hit:
+        return cached
+
+    result = None
     try:
-        resp = requests.get(
+        resp = _GEO_SESSION.get(
             "https://nominatim.openstreetmap.org/reverse",
             params={
                 "format": "jsonv2",
@@ -199,7 +269,7 @@ def reverse_geocode_gps(lat: float, lng: float) -> Optional[str]:
                 "User-Agent": "OmniDeliveryPOS-Security/1.0",
                 "Accept-Language": "en",
             },
-            timeout=4,
+            timeout=2.2,
         )
         if resp.ok:
             data = resp.json()
@@ -223,36 +293,41 @@ def reverse_geocode_gps(lat: float, lng: float) -> Optional[str]:
                 if len(parts) >= 4:
                     break
             if parts:
-                return ", ".join(parts)
-            display_name = (data.get("display_name") or "").strip()
-            if display_name:
-                return display_name[:140]
+                result = ", ".join(parts)
+            else:
+                display_name = (data.get("display_name") or "").strip()
+                if display_name:
+                    result = display_name[:140]
     except Exception:
         pass
 
     # Fallback reverse-geocoder if Nominatim rate-limits cloud IPs
-    try:
-        resp = requests.get(
-            "https://api.bigdatacloud.net/data/reverse-geocode-client",
-            params={
-                "latitude": f"{lat:.6f}",
-                "longitude": f"{lng:.6f}",
-                "localityLanguage": "en",
-            },
-            timeout=4,
-        )
-        if resp.ok:
-            data = resp.json()
-            parts = []
-            for key in ("locality", "city", "principalSubdivision", "countryName"):
-                val = (data.get(key) or "").strip()
-                if val and val not in parts:
-                    parts.append(val)
-            if parts:
-                return ", ".join(parts)
-    except Exception:
-        pass
-    return None
+    if result is None:
+        try:
+            resp = _GEO_SESSION.get(
+                "https://api.bigdatacloud.net/data/reverse-geocode-client",
+                params={
+                    "latitude": f"{lat:.6f}",
+                    "longitude": f"{lng:.6f}",
+                    "localityLanguage": "en",
+                },
+                timeout=2.2,
+            )
+            if resp.ok:
+                data = resp.json()
+                parts = []
+                for key in ("locality", "city", "principalSubdivision", "countryName"):
+                    val = (data.get(key) or "").strip()
+                    if val and val not in parts:
+                        parts.append(val)
+                if parts:
+                    result = ", ".join(parts)
+        except Exception:
+            pass
+
+    if result is not None:
+        _set_cached_geocode(lat, lng, result)
+    return result
 
 
 def _timezone_mismatch(
@@ -292,7 +367,20 @@ def resolve_location_and_vpn(
 ) -> Dict[str, object]:
     gps_lat, gps_lng, gps_acc = sanitize_coordinates(lat, lng, accuracy_m)
     tz_clean = (device_timezone or "").strip()[:80] or None
-    ip_geo = lookup_ip_geo(ip)
+
+    # Fetch IP Geo + GPS Reverse-Geocode in parallel to cut latency in half
+    ip_geo = None
+    place = None
+    if gps_lat is not None and gps_lng is not None and is_public_ip(ip):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_ip = pool.submit(lookup_ip_geo, ip)
+            f_geo = pool.submit(reverse_geocode_gps, gps_lat, gps_lng)
+            ip_geo = f_ip.result()
+            place = f_geo.result()
+    else:
+        ip_geo = lookup_ip_geo(ip)
+        if gps_lat is not None and gps_lng is not None:
+            place = reverse_geocode_gps(gps_lat, gps_lng)
 
     ip_loc_parts = []
     if ip_geo:
@@ -319,7 +407,6 @@ def resolve_location_and_vpn(
             vpn_reason = tz_reason
 
     if gps_lat is not None and gps_lng is not None:
-        place = reverse_geocode_gps(gps_lat, gps_lng)
         acc_note = f" (±{int(gps_acc)}m)" if gps_acc is not None and gps_acc > 0 else ""
         location_label = f"{place or f'{gps_lat:.5f}, {gps_lng:.5f}'}{acc_note}"
         is_coarse_browser = gps_acc is not None and gps_acc > 1500.0
@@ -358,6 +445,45 @@ def resolve_location_and_vpn(
     }
 
 
+def _has_fast_geo_cache(
+    ip: Optional[str],
+    lat: Optional[float],
+    lng: Optional[float],
+) -> bool:
+    clean_ip = (ip or "").strip()
+    if is_public_ip(clean_ip):
+        hit, _ = _get_cached_ip_geo(clean_ip)
+        if not hit:
+            return False
+    gps_lat, gps_lng, _ = sanitize_coordinates(lat, lng, None)
+    if gps_lat is not None and gps_lng is not None:
+        hit, _ = _get_cached_geocode(gps_lat, gps_lng)
+        if not hit:
+            return False
+    return True
+
+
+def _build_enriched_details(
+    base_details: Optional[Dict[str, object]],
+    resolved: Dict[str, object],
+) -> Dict[str, object]:
+    details = dict(base_details or {})
+    src = resolved.get("location_source") or "IP"
+    if resolved.get("location_label"):
+        details[f"Current Location ({src})"] = resolved["location_label"]
+    if resolved.get("maps_url"):
+        details["Google Maps"] = resolved["maps_url"]
+    if resolved.get("ip_location") and src in ("GPS", "Browser Coarse"):
+        details["IP Location"] = resolved["ip_location"]
+    if resolved.get("device_timezone"):
+        details["Device Timezone"] = resolved["device_timezone"]
+    if resolved.get("vpn_detected"):
+        details["VPN / Proxy"] = f"⚠️ YES ({resolved.get('vpn_reason') or 'Suspected'})"
+    else:
+        details["VPN / Proxy"] = "No (Direct)"
+    return details
+
+
 def enrich_activity_log_async(
     log_id: Optional[int],
     ip: Optional[str],
@@ -370,7 +496,25 @@ def enrich_activity_log_async(
     telegram_details: Optional[Dict[str, object]] = None,
     notify_if_vpn_title: Optional[str] = None,
 ) -> None:
+    captured_at = datetime.now(_CAMBODIA_TZ)
+
     def _worker() -> None:
+        sent_ref = None
+        fast_cached = _has_fast_geo_cache(ip, lat, lng)
+
+        # Fire Telegram immediately (<300ms) if Geo lookup is not cached yet, then edit in-place once Geo completes!
+        if telegram_title and not fast_cached:
+            init_details = dict(telegram_details or {})
+            gps_lat, gps_lng, _ = sanitize_coordinates(lat, lng, None)
+            if gps_lat is not None and gps_lng is not None:
+                init_details["GPS Coordinates"] = f"{gps_lat:.5f}, {gps_lng:.5f}"
+                init_details["Google Maps"] = build_maps_url(gps_lat, gps_lng)
+            else:
+                init_details["Location"] = "Resolving IP / Geo..."
+            sent_ref = tg_svc.send_security_alert_immediate(
+                telegram_title, init_details, event_time=captured_at
+            )
+
         resolved = resolve_location_and_vpn(
             ip, lat, lng, accuracy_m, device_timezone, device_utc_offset_mins
         )
@@ -396,21 +540,16 @@ def enrich_activity_log_async(
             effective_title = notify_if_vpn_title
 
         if effective_title:
-            details = dict(telegram_details or {})
-            src = resolved.get("location_source") or "IP"
-            if resolved.get("location_label"):
-                details[f"Current Location ({src})"] = resolved["location_label"]
-            if resolved.get("maps_url"):
-                details["Google Maps"] = resolved["maps_url"]
-            if resolved.get("ip_location") and src in ("GPS", "Browser Coarse"):
-                details["IP Location"] = resolved["ip_location"]
-            if resolved.get("device_timezone"):
-                details["Device Timezone"] = resolved["device_timezone"]
-            if resolved.get("vpn_detected"):
-                details["VPN / Proxy"] = f"⚠️ YES ({resolved.get('vpn_reason') or 'Suspected'})"
+            enriched = _build_enriched_details(telegram_details, resolved)
+            if sent_ref is not None:
+                tg_svc.edit_security_alert(
+                    sent_ref, effective_title, enriched, event_time=captured_at
+                )
             else:
-                details["VPN / Proxy"] = "No (Direct)"
-            send_security_alert_sync(effective_title, details)
+                try:
+                    tg_svc.send_security_alert_sync(effective_title, enriched, event_time=captured_at)
+                except TypeError:
+                    tg_svc.send_security_alert_sync(effective_title, enriched)
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -423,8 +562,26 @@ def enrich_blocked_ip_async(
     duration_seconds: int,
     notify_telegram: bool = True,
 ) -> None:
+    captured_at = datetime.now(_CAMBODIA_TZ)
+
     def _worker() -> None:
         from app.models.blocked_ip import BlockedIP
+
+        hours = max(1, duration_seconds // 3600)
+        ban_title = f"🚫 ATTACKER IP AUTO-BANNED ({hours}h)"
+        base_details: Dict[str, object] = {
+            "IP Address": ip,
+            "Reason": reason,
+            "Path Probed": (path or "")[:160],
+            "User-Agent": (user_agent or "")[:120],
+            "Defense": f"All requests rejected with 403 for {hours}h",
+        }
+        sent_ref = None
+        if notify_telegram and not _has_fast_geo_cache(ip, None, None):
+            init_details = {**base_details, "Attacker Location": "Resolving IP / VPN..."}
+            sent_ref = tg_svc.send_security_alert_immediate(
+                ban_title, init_details, event_time=captured_at
+            )
 
         resolved = resolve_location_and_vpn(ip, None, None, None, None, None)
         try:
@@ -441,14 +598,7 @@ def enrich_blocked_ip_async(
             pass
 
         if notify_telegram:
-            hours = max(1, duration_seconds // 3600)
-            details: Dict[str, object] = {
-                "IP Address": ip,
-                "Reason": reason,
-                "Path Probed": (path or "")[:160],
-                "User-Agent": (user_agent or "")[:120],
-                "Defense": f"All requests rejected with 403 for {hours}h",
-            }
+            details = dict(base_details)
             if resolved.get("ip_location") or resolved.get("location_label"):
                 details["Attacker Location"] = resolved.get("ip_location") or resolved.get("location_label")
             if resolved.get("maps_url"):
@@ -458,7 +608,13 @@ def enrich_blocked_ip_async(
                 if resolved.get("vpn_detected")
                 else "No (Direct)"
             )
-            send_security_alert_sync(f"🚫 ATTACKER IP AUTO-BANNED ({hours}h)", details)
+            if sent_ref is not None:
+                tg_svc.edit_security_alert(sent_ref, ban_title, details, event_time=captured_at)
+            else:
+                try:
+                    tg_svc.send_security_alert_sync(ban_title, details, event_time=captured_at)
+                except TypeError:
+                    tg_svc.send_security_alert_sync(ban_title, details)
 
     threading.Thread(target=_worker, daemon=True).start()
 

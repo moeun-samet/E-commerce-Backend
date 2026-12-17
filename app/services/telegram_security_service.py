@@ -8,6 +8,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
+
+_TG_SESSION = requests.Session()
+_TG_ADAPTER = HTTPAdapter(pool_connections=4, pool_maxsize=12)
+_TG_SESSION.mount("https://", _TG_ADAPTER)
+_TG_SESSION.mount("http://", _TG_ADAPTER)
 
 _LOCK = threading.Lock()
 _FAILED_ATTEMPTS: Dict[str, List[float]] = defaultdict(list)
@@ -142,18 +148,33 @@ def _get_telegram_config() -> Tuple[str, str, bool]:
 _CAMBODIA_TZ = timezone(timedelta(hours=7))
 
 
-def send_telegram_raw(token: str, chat_id: str, title: str, details: Dict[str, object]) -> Tuple[bool, str]:
-    now_str = datetime.now(_CAMBODIA_TZ).strftime("%Y-%m-%d %I:%M:%S %p (ICT)")
+def format_telegram_html(
+    title: str,
+    details: Dict[str, object],
+    event_time: Optional[datetime] = None,
+) -> str:
+    dt = event_time.astimezone(_CAMBODIA_TZ) if event_time else datetime.now(_CAMBODIA_TZ)
+    now_str = dt.strftime("%Y-%m-%d %I:%M:%S %p (ICT)")
     lines = [f"<b>{html.escape(title)}</b>"]
     for key, val in details.items():
         if val is None or val == "":
             continue
         lines.append(f"• <b>{html.escape(str(key))}:</b> <code>{html.escape(str(val))}</code>")
     lines.append(f"• <b>Time:</b> <code>{now_str}</code>")
-    message = "\n".join(lines)
+    return "\n".join(lines)
 
+
+def send_telegram_message(
+    token: str,
+    chat_id: str,
+    title: str,
+    details: Dict[str, object],
+    event_time: Optional[datetime] = None,
+    timeout: float = 4.0,
+) -> Tuple[bool, str, Optional[int]]:
+    message = format_telegram_html(title, details, event_time=event_time)
     try:
-        resp = requests.post(
+        resp = _TG_SESSION.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
             json={
                 "chat_id": chat_id,
@@ -161,37 +182,108 @@ def send_telegram_raw(token: str, chat_id: str, title: str, details: Dict[str, o
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             },
-            timeout=8,
+            timeout=timeout,
         )
         if resp.ok:
-            return True, "Sent"
-        return False, resp.text[:300]
+            msg_id = None
+            try:
+                msg_id = (resp.json().get("result") or {}).get("message_id")
+            except Exception:
+                pass
+            return True, "Sent", msg_id
+        return False, resp.text[:300], None
     except Exception as exc:
-        return False, str(exc)[:300]
+        return False, str(exc)[:300], None
+
+
+def edit_telegram_message(
+    token: str,
+    chat_id: str,
+    message_id: int,
+    title: str,
+    details: Dict[str, object],
+    event_time: Optional[datetime] = None,
+    timeout: float = 4.0,
+) -> bool:
+    message = format_telegram_html(title, details, event_time=event_time)
+    try:
+        resp = _TG_SESSION.post(
+            f"https://api.telegram.org/bot{token}/editMessageText",
+            json={
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": message,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=timeout,
+        )
+        return resp.ok
+    except Exception:
+        return False
+
+
+def send_telegram_raw(token: str, chat_id: str, title: str, details: Dict[str, object]) -> Tuple[bool, str]:
+    ok, msg, _ = send_telegram_message(token, chat_id, title, details)
+    return ok, msg
+
+
+def send_security_alert_immediate(
+    title: str,
+    details: Dict[str, object],
+    event_time: Optional[datetime] = None,
+) -> Optional[Tuple[str, str, int]]:
+    """Send Telegram alert immediately using pooled HTTPS session and return (token, chat_id, message_id)."""
+    token, chat_id, enabled = _get_telegram_config()
+    if not enabled or not token or not chat_id:
+        return None
+    ok, _, msg_id = send_telegram_message(
+        token, chat_id, title, details, event_time=event_time, timeout=3.0
+    )
+    if ok and msg_id is not None:
+        return token, chat_id, int(msg_id)
+    return None
+
+
+def edit_security_alert(
+    sent_ref: Tuple[str, str, int],
+    title: str,
+    details: Dict[str, object],
+    event_time: Optional[datetime] = None,
+) -> bool:
+    token, chat_id, msg_id = sent_ref
+    return edit_telegram_message(
+        token, chat_id, msg_id, title, details, event_time=event_time, timeout=3.0
+    )
 
 
 def send_security_alert(title: str, details: Dict[str, object]) -> None:
     token, chat_id, enabled = _get_telegram_config()
     if not enabled or not token or not chat_id:
         return
+    captured_at = datetime.now(_CAMBODIA_TZ)
 
     def _post():
-        send_telegram_raw(token, chat_id, title, details)
+        send_telegram_message(token, chat_id, title, details, event_time=captured_at)
 
     threading.Thread(target=_post, daemon=True).start()
 
 
-def send_security_alert_sync(title: str, details: Dict[str, object]) -> None:
-    """Send alert synchronously (used during server shutdown/sleep)."""
+def send_security_alert_sync(
+    title: str,
+    details: Dict[str, object],
+    event_time: Optional[datetime] = None,
+) -> None:
+    """Send alert synchronously (used during server shutdown/sleep or inside worker threads)."""
     token, chat_id, enabled = _get_telegram_config()
     if not enabled or not token or not chat_id:
         return
-    send_telegram_raw(token, chat_id, title, details)
+    send_telegram_message(token, chat_id, title, details, event_time=event_time, timeout=3.5)
 
 
 def detect_latest_chat_id(token: str) -> Optional[Dict[str, str]]:
     try:
-        resp = requests.get(
+        resp = _TG_SESSION.get(
             f"https://api.telegram.org/bot{token}/getUpdates",
             params={"limit": 25},
             timeout=8,

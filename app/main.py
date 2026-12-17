@@ -32,6 +32,7 @@ from app.services.telegram_security_service import (
     extract_trusted_client_ip,
     is_ip_banned,
     is_malicious_scanner_ua,
+    prewarm_telegram_connection,
     send_security_alert,
     send_security_alert_sync,
 )
@@ -115,6 +116,7 @@ async def lifespan(app_instance: FastAPI):
         _shutdown_notified = False
     with _wake_opener_lock:
         _awaiting_wake_opener = True
+    prewarm_telegram_connection()
     send_security_alert(
         "🟢 Server Woke Up / Online",
         {

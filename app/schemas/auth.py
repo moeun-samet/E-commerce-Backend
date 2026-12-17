@@ -34,6 +34,7 @@ class AdminLoginRequest(ClientTelemetryMixin):
 
 class SessionOpenRequest(ClientTelemetryMixin):
     source: Optional[str] = None
+    quiet_gps_update: bool = False
 
 class UpdateProfileRequest(BaseModel):
     full_name: Optional[str] = None

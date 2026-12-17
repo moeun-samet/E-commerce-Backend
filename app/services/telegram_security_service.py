@@ -1,6 +1,8 @@
 import html
 import ipaddress
 import os
+import queue
+import socket
 import threading
 import time
 from collections import defaultdict
@@ -9,11 +11,17 @@ from typing import Dict, List, Optional, Tuple
 
 import requests
 from requests.adapters import HTTPAdapter
+import urllib3.util.connection as urllib3_cn
+
+# Prevent 3-5s Happy-Eyeballs IPv6 stalls on cloud containers / Windows networks
+urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
 
 _TG_SESSION = requests.Session()
 _TG_ADAPTER = HTTPAdapter(pool_connections=4, pool_maxsize=12)
 _TG_SESSION.mount("https://", _TG_ADAPTER)
 _TG_SESSION.mount("http://", _TG_ADAPTER)
+_TG_QUEUE: "queue.Queue[Tuple[str, str, str, Dict[str, object], datetime]]" = queue.Queue(maxsize=200)
+_TG_WORKER_STARTED = False
 
 _LOCK = threading.Lock()
 _FAILED_ATTEMPTS: Dict[str, List[float]] = defaultdict(list)
@@ -110,7 +118,7 @@ def _get_telegram_config() -> Tuple[str, str, bool]:
     now = time.time()
     with _LOCK:
         cached_at = float(_CONFIG_CACHE.get("loaded_at", 0.0))
-        if now - cached_at < 30:
+        if now - cached_at < 300:
             db_token = str(_CONFIG_CACHE.get("token", ""))
             db_chat_id = str(_CONFIG_CACHE.get("chat_id", ""))
             db_enabled = bool(_CONFIG_CACHE.get("enabled", True))
@@ -228,6 +236,42 @@ def send_telegram_raw(token: str, chat_id: str, title: str, details: Dict[str, o
     return ok, msg
 
 
+def _ensure_tg_worker() -> None:
+    global _TG_WORKER_STARTED
+    with _LOCK:
+        if _TG_WORKER_STARTED:
+            return
+        _TG_WORKER_STARTED = True
+
+    def _loop() -> None:
+        while True:
+            token, chat_id, title, details, event_time = _TG_QUEUE.get()
+            try:
+                send_telegram_message(
+                    token, chat_id, title, details, event_time=event_time, timeout=6.0
+                )
+            except Exception:
+                pass
+            finally:
+                _TG_QUEUE.task_done()
+
+    threading.Thread(target=_loop, daemon=True, name="tg-alert-worker").start()
+
+
+def prewarm_telegram_connection() -> None:
+    """Warm config cache and TLS keep-alive connection to api.telegram.org on startup."""
+    _ensure_tg_worker()
+
+    def _warm() -> None:
+        try:
+            _get_telegram_config()
+            _TG_SESSION.head("https://api.telegram.org", timeout=3.5)
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, daemon=True, name="tg-prewarm").start()
+
+
 def send_security_alert_immediate(
     title: str,
     details: Dict[str, object],
@@ -238,7 +282,7 @@ def send_security_alert_immediate(
     if not enabled or not token or not chat_id:
         return None
     ok, _, msg_id = send_telegram_message(
-        token, chat_id, title, details, event_time=event_time, timeout=3.0
+        token, chat_id, title, details, event_time=event_time, timeout=6.0
     )
     if ok and msg_id is not None:
         return token, chat_id, int(msg_id)
@@ -253,7 +297,7 @@ def edit_security_alert(
 ) -> bool:
     token, chat_id, msg_id = sent_ref
     return edit_telegram_message(
-        token, chat_id, msg_id, title, details, event_time=event_time, timeout=3.0
+        token, chat_id, msg_id, title, details, event_time=event_time, timeout=5.0
     )
 
 
@@ -262,11 +306,15 @@ def send_security_alert(title: str, details: Dict[str, object]) -> None:
     if not enabled or not token or not chat_id:
         return
     captured_at = datetime.now(_CAMBODIA_TZ)
-
-    def _post():
-        send_telegram_message(token, chat_id, title, details, event_time=captured_at)
-
-    threading.Thread(target=_post, daemon=True).start()
+    _ensure_tg_worker()
+    try:
+        _TG_QUEUE.put_nowait((token, chat_id, title, dict(details), captured_at))
+    except queue.Full:
+        threading.Thread(
+            target=send_telegram_message,
+            args=(token, chat_id, title, details, captured_at, 6.0),
+            daemon=True,
+        ).start()
 
 
 def send_security_alert_sync(
@@ -278,7 +326,7 @@ def send_security_alert_sync(
     token, chat_id, enabled = _get_telegram_config()
     if not enabled or not token or not chat_id:
         return
-    send_telegram_message(token, chat_id, title, details, event_time=event_time, timeout=3.5)
+    send_telegram_message(token, chat_id, title, details, event_time=event_time, timeout=5.0)
 
 
 def detect_latest_chat_id(token: str) -> Optional[Dict[str, str]]:

@@ -843,6 +843,28 @@ def report_session_open(
     """Record when an already-signed-in user opens the App or Web Portal with live GPS telemetry."""
     client_ip = _extract_client_ip(http_request)
     has_gps = payload.latitude is not None and payload.longitude is not None
+
+    if payload.quiet_gps_update and has_gps:
+        latest_log = (
+            db.query(LoginActivityLog)
+            .filter(LoginActivityLog.user_id == current_user.id)
+            .order_by(LoginActivityLog.id.desc())
+            .first()
+        )
+        if latest_log is not None:
+            lat, lng, acc, device_tz, device_offset = _extract_telemetry(http_request, payload)
+            if lat is not None and lng is not None:
+                enrich_activity_log_async(
+                    log_id=latest_log.id,
+                    ip=client_ip,
+                    lat=lat,
+                    lng=lng,
+                    accuracy_m=acc,
+                    device_timezone=device_tz,
+                    device_utc_offset_mins=device_offset,
+                )
+                return {"recorded": True, "updated_log_id": latest_log.id}
+
     bucket_name = "session_open_gps" if has_gps else "session_open"
     if check_rate_limit(bucket_name, f"{current_user.id}:{client_ip}", max_hits=1, window_seconds=300):
         return {"recorded": False, "throttled": True}

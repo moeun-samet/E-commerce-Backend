@@ -10,8 +10,18 @@ from sqlalchemy.orm import sessionmaker
 from app.core.config import settings
 from app.core.database import Base
 from app.models.blocked_ip import BlockedIP
+from app.models.deleted_backup import DeletedBackup
 from app.models.user import User, UserRole
 from app.routers.auth import create_user, require_driver, user_register
+from app.routers.security import (
+    BulkDeleteBackupsRequest,
+    _require_security_admin,
+    clear_all_deleted_backups_delete,
+    clear_all_deleted_backups_post,
+    delete_selected_backups,
+    delete_single_backup,
+    list_deleted_backups,
+)
 from app.schemas.auth import CreateUserRequest, RegisterRequest
 from app.services import telegram_security_service as sec
 
@@ -289,6 +299,116 @@ class SecurityHardeningTests(unittest.TestCase):
             resp = user_register(payload, http_req, db=self.session)
         self.assertEqual(resp.user.email, "realcustomer@gmail.com")
         self.assertEqual(resp.user.role, UserRole.CUSTOMER.value)
+
+    def _seed_admin_and_backups(self, count: int = 5):
+        admin = User(
+            email="admin@omnishop.com",
+            hashed_password="x",
+            full_name="Admin",
+            role=UserRole.ADMIN.value,
+            is_active=True,
+        )
+        self.session.add(admin)
+        backups = []
+        for idx in range(1, count + 1):
+            b = DeletedBackup(
+                entity_type="user",
+                entity_id=100 + idx,
+                entity_label=f"deleted-{idx}@example.com",
+                payload_json="{}",
+                deleted_by="admin@omnishop.com",
+            )
+            self.session.add(b)
+            backups.append(b)
+        self.session.commit()
+        for b in backups:
+            self.session.refresh(b)
+        self.session.refresh(admin)
+        return admin, backups
+
+    def test_backups_list_supports_legacy_and_paginated_modes(self):
+        admin, _backups = self._seed_admin_and_backups(5)
+
+        legacy = list_deleted_backups(limit=100, page=None, page_size=10, db=self.session, current_user=admin)
+        self.assertIsInstance(legacy, list)
+        self.assertEqual(len(legacy), 5)
+
+        page1 = list_deleted_backups(limit=100, page=1, page_size=2, db=self.session, current_user=admin)
+        self.assertEqual(page1["total"], 5)
+        self.assertEqual(page1["page"], 1)
+        self.assertEqual(page1["page_size"], 2)
+        self.assertEqual(page1["total_pages"], 3)
+        self.assertEqual(len(page1["items"]), 2)
+
+        page3 = list_deleted_backups(limit=100, page=3, page_size=2, db=self.session, current_user=admin)
+        self.assertEqual(page3["page"], 3)
+        self.assertEqual(len(page3["items"]), 1)
+
+        clamped = list_deleted_backups(limit=100, page=99, page_size=2, db=self.session, current_user=admin)
+        self.assertEqual(clamped["page"], 3)
+        self.assertEqual(len(clamped["items"]), 1)
+
+    @patch("app.routers.security.send_security_alert")
+    def test_backups_single_selected_and_delete_all(self, mock_alert):
+        admin, backups = self._seed_admin_and_backups(5)
+
+        # Single delete
+        single_resp = delete_single_backup(backups[0].id, db=self.session, current_user=admin)
+        self.assertEqual(single_resp["deleted_count"], 1)
+        self.assertEqual(single_resp["pending_backups"], 4)
+        self.assertEqual(self.session.query(DeletedBackup).count(), 4)
+
+        # Single delete missing -> 404
+        with self.assertRaises(HTTPException) as exc:
+            delete_single_backup(backups[0].id, db=self.session, current_user=admin)
+        self.assertEqual(exc.exception.status_code, 404)
+
+        # Bulk delete selected
+        selected_resp = delete_selected_backups(
+            BulkDeleteBackupsRequest(ids=[backups[1].id, backups[2].id, backups[2].id]),
+            db=self.session,
+            current_user=admin,
+        )
+        self.assertEqual(selected_resp["deleted_count"], 2)
+        self.assertEqual(selected_resp["pending_backups"], 2)
+        self.assertEqual(self.session.query(DeletedBackup).count(), 2)
+
+        # Empty selection -> 400
+        with self.assertRaises(HTTPException) as empty_exc:
+            delete_selected_backups(
+                BulkDeleteBackupsRequest(ids=[]),
+                db=self.session,
+                current_user=admin,
+            )
+        self.assertEqual(empty_exc.exception.status_code, 400)
+
+        # Clear all via POST /backups/clear
+        clear_resp = clear_all_deleted_backups_post(db=self.session, current_user=admin)
+        self.assertEqual(clear_resp["deleted_count"], 2)
+        self.assertEqual(clear_resp["pending_backups"], 0)
+        self.assertEqual(self.session.query(DeletedBackup).count(), 0)
+
+        # Clear all via DELETE /backups when empty
+        empty_clear = clear_all_deleted_backups_delete(db=self.session, current_user=admin)
+        self.assertEqual(empty_clear["deleted_count"], 0)
+        self.assertEqual(mock_alert.call_count, 3)
+
+    @patch("app.routers.security.record_unauthorized_access")
+    def test_non_admin_cannot_access_backup_management(self, mock_unauth):
+        customer = User(
+            email="cust@example.com",
+            hashed_password="x",
+            full_name="Customer",
+            role=UserRole.CUSTOMER.value,
+            is_active=True,
+        )
+        self.session.add(customer)
+        self.session.commit()
+        req = _fake_request(path="/api/v1/security-settings/backups/clear")
+        with self.assertRaises(HTTPException) as exc:
+            _require_security_admin(req, db=self.session, current_user=customer)
+        self.assertEqual(exc.exception.status_code, 403)
+        mock_unauth.assert_called_once()
 
 
 if __name__ == "__main__":

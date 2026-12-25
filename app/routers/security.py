@@ -38,6 +38,10 @@ class SecurityTestRequest(BaseModel):
     telegram_chat_id: str | None = None
 
 
+class BulkDeleteBackupsRequest(BaseModel):
+    ids: list[int]
+
+
 def _require_security_admin(
     request: Request,
     db: Session = Depends(get_db),
@@ -240,31 +244,47 @@ def test_telegram_alert(
     }
 
 
+def _serialize_backup(b: DeletedBackup) -> dict:
+    return {
+        "id": b.id,
+        "entity_type": b.entity_type,
+        "entity_id": b.entity_id,
+        "entity_label": b.entity_label,
+        "deleted_by": b.deleted_by,
+        "deleted_at": b.deleted_at.isoformat() if b.deleted_at else None,
+        "restored_at": b.restored_at.isoformat() if b.restored_at else None,
+    }
+
+
 @router.get("/backups")
 def list_deleted_backups(
     limit: int = 100,
+    page: int | None = None,
+    page_size: int = 10,
     db: Session = Depends(get_db),
     current_user: User = Depends(_require_security_admin),
 ):
-    safe_limit = max(1, min(limit, 300))
-    rows = (
-        db.query(DeletedBackup)
-        .order_by(DeletedBackup.deleted_at.desc(), DeletedBackup.id.desc())
-        .limit(safe_limit)
-        .all()
+    query = db.query(DeletedBackup).order_by(
+        DeletedBackup.deleted_at.desc(), DeletedBackup.id.desc()
     )
-    return [
-        {
-            "id": b.id,
-            "entity_type": b.entity_type,
-            "entity_id": b.entity_id,
-            "entity_label": b.entity_label,
-            "deleted_by": b.deleted_by,
-            "deleted_at": b.deleted_at.isoformat() if b.deleted_at else None,
-            "restored_at": b.restored_at.isoformat() if b.restored_at else None,
-        }
-        for b in rows
-    ]
+    if page is None:
+        safe_limit = max(1, min(limit, 300))
+        rows = query.limit(safe_limit).all()
+        return [_serialize_backup(b) for b in rows]
+
+    safe_page_size = max(1, min(page_size, 100))
+    total = db.query(DeletedBackup).count()
+    total_pages = max(1, (total + safe_page_size - 1) // safe_page_size)
+    safe_page = max(1, min(page, total_pages))
+    offset = (safe_page - 1) * safe_page_size
+    rows = query.offset(offset).limit(safe_page_size).all()
+    return {
+        "items": [_serialize_backup(b) for b in rows],
+        "total": total,
+        "page": safe_page,
+        "page_size": safe_page_size,
+        "total_pages": total_pages,
+    }
 
 
 @router.post("/backups/restore-all")
@@ -278,6 +298,86 @@ def restore_all_deleted_backups(
         "restored_count": count,
         "message": f"Reloaded {count} deleted records back into the database!",
     }
+
+
+@router.post("/backups/delete-selected")
+def delete_selected_backups(
+    payload: BulkDeleteBackupsRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_security_admin),
+):
+    unique_ids = list(
+        dict.fromkeys(i for i in payload.ids if isinstance(i, int) and i > 0)
+    )
+    if not unique_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please select at least one backup record to delete.",
+        )
+    if len(unique_ids) > 300:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You can delete at most 300 backup records at a time.",
+        )
+
+    deleted_count = (
+        db.query(DeletedBackup)
+        .filter(DeletedBackup.id.in_(unique_ids))
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+
+    if deleted_count > 0:
+        send_security_alert(
+            "🗑️ Selected Recovery Backups Deleted",
+            {
+                "Deleted By": current_user.email,
+                "Deleted Count": str(deleted_count),
+                "Requested IDs": str(len(unique_ids)),
+            },
+        )
+
+    return {
+        **_serialize_security(db),
+        "deleted_count": deleted_count,
+        "message": f"Permanently deleted {deleted_count} selected backup record(s).",
+    }
+
+
+def _clear_all_backups_impl(db: Session, current_user: User) -> dict:
+    deleted_count = db.query(DeletedBackup).delete(synchronize_session=False)
+    db.commit()
+
+    if deleted_count > 0:
+        send_security_alert(
+            "🗑️ Data Recovery Vault Cleared",
+            {
+                "Cleared By": current_user.email,
+                "Deleted Count": str(deleted_count),
+            },
+        )
+
+    return {
+        **_serialize_security(db),
+        "deleted_count": deleted_count,
+        "message": f"Cleared {deleted_count} backup record(s) from Data Recovery Vault.",
+    }
+
+
+@router.post("/backups/clear")
+def clear_all_deleted_backups_post(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_security_admin),
+):
+    return _clear_all_backups_impl(db, current_user)
+
+
+@router.delete("/backups")
+def clear_all_deleted_backups_delete(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_security_admin),
+):
+    return _clear_all_backups_impl(db, current_user)
 
 
 @router.post("/backups/{backup_id}/restore")
@@ -301,6 +401,42 @@ def restore_deleted_backup_item(
             "entity_label": backup.entity_label,
             "restored_at": backup.restored_at.isoformat() if backup.restored_at else None,
         },
+    }
+
+
+@router.delete("/backups/{backup_id}")
+def delete_single_backup(
+    backup_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_security_admin),
+):
+    backup = db.query(DeletedBackup).filter(DeletedBackup.id == backup_id).first()
+    if not backup:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Backup record not found",
+        )
+
+    label = backup.entity_label or f"{backup.entity_type} #{backup.entity_id}"
+    entity_type = backup.entity_type
+    db.delete(backup)
+    db.commit()
+
+    send_security_alert(
+        "🗑️ Recovery Backup Deleted",
+        {
+            "Deleted By": current_user.email,
+            "Type": entity_type,
+            "Item": label,
+            "Backup ID": str(backup_id),
+        },
+    )
+
+    return {
+        **_serialize_security(db),
+        "deleted_count": 1,
+        "deleted_id": backup_id,
+        "message": f"Permanently deleted backup '{label}'.",
     }
 
 

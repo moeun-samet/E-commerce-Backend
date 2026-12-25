@@ -810,11 +810,13 @@ def record_unauthorized_access(
     alert_title: str,
     db=None,
 ) -> Dict[str, bool]:
-    """Alert on unauthorized privileged access and auto-ban / revoke on repeat probes.
+    """Alert on unauthorized privileged access and auto-ban / revoke immediately on customer probes.
 
-    - 3rd unauthorized Admin/Staff hit in 5 min (by IP or user): revoke user's JWTs and ban IP for 24h.
-    - 5th unauthorized Admin/Staff hit in 15 min by a customer account (even across rotated VPN IPs):
-      auto-suspend the customer account as well.
+    - Customer probing any Admin/Staff/Security/Storage/Driver endpoint:
+      * 1st hit: immediately revoke JWTs and ban IP for 24h.
+      * 2nd hit within 15 min (even after rotating VPN IP): auto-suspend the customer account.
+    - Non-customer staff (cashier/driver) hitting an Admin-only endpoint:
+      * 3rd hit in 5 min: revoke JWTs and ban IP for 24h (never auto-suspends staff accounts).
     """
     client_ip = extract_trusted_client_ip(request)
     headers = getattr(request, "headers", None) or {}
@@ -823,19 +825,25 @@ def record_unauthorized_access(
     user_email = getattr(user, "email", "unknown")
     user_role = getattr(user, "role", "unknown")
 
-    ip_triggered = bool(
-        client_ip != "unknown"
-        and check_rate_limit("unauth_priv_ip", client_ip, max_hits=2, window_seconds=300)
-    )
-    user_triggered = bool(
-        user_id is not None
-        and check_rate_limit("unauth_priv_user", str(user_id), max_hits=2, window_seconds=300)
-    )
-    severe_customer_triggered = bool(
-        user_id is not None
-        and user_role == "customer"
-        and check_rate_limit("unauth_priv_customer_severe", str(user_id), max_hits=4, window_seconds=900)
-    )
+    is_customer_probe = user_role == "customer"
+
+    if is_customer_probe:
+        ip_triggered = True
+        user_triggered = True
+        severe_customer_triggered = bool(
+            user_id is not None
+            and check_rate_limit("unauth_priv_customer_severe", str(user_id), max_hits=1, window_seconds=900)
+        )
+    else:
+        ip_triggered = bool(
+            client_ip != "unknown"
+            and check_rate_limit("unauth_priv_ip", client_ip, max_hits=2, window_seconds=300)
+        )
+        user_triggered = bool(
+            user_id is not None
+            and check_rate_limit("unauth_priv_user", str(user_id), max_hits=2, window_seconds=300)
+        )
+        severe_customer_triggered = False
 
     revoked = False
     suspended = False
@@ -900,7 +908,7 @@ def record_unauthorized_access(
                 "User Email": user_email,
                 "IP Address": client_ip,
                 "Endpoint": endpoint,
-                "Reason": "5+ unauthorized Admin/Staff probes in 15m",
+                "Reason": "2+ unauthorized Admin/Staff/Driver probes in 15m",
                 "Action": "Account deactivated + all JWT sessions revoked",
             },
         )

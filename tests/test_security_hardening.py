@@ -132,29 +132,21 @@ class SecurityHardeningTests(unittest.TestCase):
             }
         )
 
-        # Hits 1 & 2: alert only, no ban/revoke yet
+        # Hit 1: customer probing Admin/Security IMMEDIATELY revokes JWT token and bans IP for 24h!
         r1 = sec.record_unauthorized_access(req_ip1, customer, "/api/v1/security-settings", "Alert", db=self.session)
-        r2 = sec.record_unauthorized_access(req_ip1, customer, "/api/v1/security-settings", "Alert", db=self.session)
-        self.assertFalse(r1["banned"] or r1["revoked"])
-        self.assertFalse(r2["banned"] or r2["revoked"])
-
-        # Hit 3: revokes JWT token and bans IP for 24h
-        r3 = sec.record_unauthorized_access(req_ip1, customer, "/api/v1/security-settings", "Alert", db=self.session)
-        self.assertTrue(r3["banned"])
-        self.assertTrue(r3["revoked"])
-        self.assertFalse(r3["suspended"])
+        self.assertTrue(r1["banned"])
+        self.assertTrue(r1["revoked"])
+        self.assertFalse(r1["suspended"])
         self.session.refresh(customer)
         self.assertEqual(customer.token_version, 2)
         self.assertTrue(customer.is_active)
         self.assertIsNotNone(sec.is_ip_banned("138.199.22.104", db=self.session))
         self.assertEqual(self.session.query(BlockedIP).filter_by(ip_address="138.199.22.104").count(), 1)
 
-        # Hits 4 & 5 from rotated VPN IPs: auto-suspends the abusive customer account
+        # Hit 2 from a rotated VPN IP: immediately auto-suspends the abusive customer account!
         req_ip2 = _fake_request(headers={"X-Forwarded-For": "198.51.100.12"})
-        req_ip3 = _fake_request(headers={"X-Forwarded-For": "198.51.100.13"})
-        sec.record_unauthorized_access(req_ip2, customer, "/api/v1/security-settings", "Alert", db=self.session)
-        r5 = sec.record_unauthorized_access(req_ip3, customer, "/api/v1/security-settings", "Alert", db=self.session)
-        self.assertTrue(r5["suspended"])
+        r2 = sec.record_unauthorized_access(req_ip2, customer, "/api/v1/security-settings", "Alert", db=self.session)
+        self.assertTrue(r2["suspended"])
         self.session.refresh(customer)
         self.assertFalse(customer.is_active)
 
@@ -237,7 +229,7 @@ class SecurityHardeningTests(unittest.TestCase):
 
     @patch.object(sec, "send_security_alert")
     @patch("app.services.location_service.enrich_blocked_ip_async")
-    def test_require_driver_alerts_and_auto_bans_on_third_probe(self, _mock_enrich, mock_alert):
+    def test_require_driver_alerts_and_auto_bans_on_first_customer_probe(self, _mock_enrich, mock_alert):
         customer = User(
             email="probe@realmail.com",
             full_name="Probe",
@@ -253,12 +245,11 @@ class SecurityHardeningTests(unittest.TestCase):
             headers={"X-Forwarded-For": "104.22.66.118", "User-Agent": "curl/7.88.1"},
             path="/api/v1/orders/driver/assigned",
         )
-        for _ in range(3):
-            with self.assertRaises(HTTPException) as exc:
-                require_driver(request=req, db=self.session, current_user=customer)
-            self.assertEqual(exc.exception.status_code, 403)
+        with self.assertRaises(HTTPException) as exc:
+            require_driver(request=req, db=self.session, current_user=customer)
+        self.assertEqual(exc.exception.status_code, 403)
 
-        self.assertEqual(mock_alert.call_count, 3)
+        self.assertEqual(mock_alert.call_count, 1)
         self.session.refresh(customer)
         self.assertEqual(customer.token_version, 2)
         self.assertIsNotNone(sec.is_ip_banned("104.22.66.118", db=self.session))

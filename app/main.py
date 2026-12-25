@@ -337,21 +337,14 @@ async def security_guard_middleware(request: Request, call_next):
                 cli_sig = is_cli_script_ua(user_agent)
                 if cli_sig:
                     api_prefix = settings.API_V1_STR.lower()
-                    instant_ban_prefixes = (
+                    cli_ban_prefixes = (
                         f"{api_prefix}/security-settings",
                         f"{api_prefix}/storage-settings",
-                        f"{api_prefix}/auth/users",
-                        f"{api_prefix}/auth/activity-logs",
-                        f"{api_prefix}/auth/admin-login",
-                    )
-                    block_prefixes = (
-                        f"{api_prefix}/auth/register",
-                        f"{api_prefix}/auth/login",
-                        f"{api_prefix}/auth/google",
+                        f"{api_prefix}/auth/",
                         f"{api_prefix}/orders",
                         f"{api_prefix}/uploads",
                     )
-                    if path_lower.startswith(instant_ban_prefixes):
+                    if path_lower.startswith(cli_ban_prefixes):
                         ban_attacker_ip(
                             client_ip,
                             reason=f"CLI script probing restricted endpoint ({cli_sig})",
@@ -362,23 +355,6 @@ async def security_guard_middleware(request: Request, call_next):
                         )
                         return _apply_security_headers(
                             JSONResponse(status_code=403, content={"detail": "Access denied"}),
-                            path_lower,
-                        )
-                    if path_lower.startswith(block_prefixes):
-                        if check_rate_limit("cli_probe", client_ip, max_hits=2, window_seconds=300):
-                            ban_attacker_ip(
-                                client_ip,
-                                reason=f"Repeated CLI script probing on auth/order endpoints ({cli_sig})",
-                                path=request.url.path,
-                                user_agent=user_agent,
-                                duration_seconds=86400,
-                                db=sec_db,
-                            )
-                        return _apply_security_headers(
-                            JSONResponse(
-                                status_code=403,
-                                content={"detail": "Automated CLI requests are not permitted on this endpoint"},
-                            ),
                             path_lower,
                         )
 
@@ -502,6 +478,28 @@ async def security_guard_middleware(request: Request, call_next):
                         duration_seconds=86400,
                         db=sec_db,
                     )
+                return _apply_security_headers(
+                    JSONResponse(status_code=403, content={"detail": "Access denied"}),
+                    path_lower,
+                )
+
+    if (
+        response.status_code == 405
+        and _hide_public_docs
+        and path_lower.startswith("/api/")
+        and request.method.upper() not in ("OPTIONS", "HEAD")
+        and not user_agent.lower().startswith("render/")
+    ):
+        with SessionLocal() as sec_db:
+            if not _has_admin_recovery_token(request, sec_db):
+                ban_attacker_ip(
+                    client_ip,
+                    reason=f"Method scan on API endpoint ({request.method.upper()} {request.url.path})",
+                    path=request.url.path,
+                    user_agent=user_agent,
+                    duration_seconds=86400,
+                    db=sec_db,
+                )
                 return _apply_security_headers(
                     JSONResponse(status_code=403, content={"detail": "Access denied"}),
                     path_lower,

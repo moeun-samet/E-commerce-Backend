@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -17,6 +17,7 @@ from app.services.telegram_security_service import (
     get_active_block_count,
     invalidate_security_config_cache,
     list_banned_ips,
+    record_unauthorized_access,
     send_security_alert,
     send_telegram_raw,
     unban_ip,
@@ -37,20 +38,24 @@ class SecurityTestRequest(BaseModel):
     telegram_chat_id: str | None = None
 
 
-def _require_admin(current_user: User) -> None:
+def _require_security_admin(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> User:
     if current_user.role != UserRole.ADMIN.value:
-        send_security_alert(
-            "🚨 Unauthorized Security Settings Access",
-            {
-                "User Email": current_user.email,
-                "Role": current_user.role,
-                "Endpoint": "/security-settings",
-            },
+        record_unauthorized_access(
+            request=request,
+            user=current_user,
+            endpoint=request.url.path or "/security-settings",
+            alert_title="🚨 Unauthorized Security Settings Access",
+            db=db,
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin permission required",
         )
+    return current_user
 
 
 def _get_or_create_setting(db: Session) -> SecuritySetting:
@@ -90,9 +95,8 @@ def _serialize_security(db: Session) -> dict:
 @router.get("")
 def get_security_settings(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_security_admin),
 ):
-    _require_admin(current_user)
     return _serialize_security(db)
 
 
@@ -100,9 +104,8 @@ def get_security_settings(
 def update_security_settings(
     payload: SecuritySettingsUpdateRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_security_admin),
 ):
-    _require_admin(current_user)
     row = _get_or_create_setting(db)
     prev_auto_reload = bool(row.auto_reload_deleted_data)
     prev_alerts = bool(row.alerts_enabled)
@@ -148,9 +151,8 @@ def update_security_settings(
 @router.post("/detect-chat-id")
 def auto_detect_telegram_chat_id(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_security_admin),
 ):
-    _require_admin(current_user)
     token, _, _ = _get_telegram_config()
     if not token:
         raise HTTPException(
@@ -190,9 +192,8 @@ def auto_detect_telegram_chat_id(
 def test_telegram_alert(
     payload: SecurityTestRequest | None = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_security_admin),
 ):
-    _require_admin(current_user)
     if payload:
         row = _get_or_create_setting(db)
         changed = False
@@ -243,9 +244,8 @@ def test_telegram_alert(
 def list_deleted_backups(
     limit: int = 100,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_security_admin),
 ):
-    _require_admin(current_user)
     safe_limit = max(1, min(limit, 300))
     rows = (
         db.query(DeletedBackup)
@@ -270,9 +270,8 @@ def list_deleted_backups(
 @router.post("/backups/restore-all")
 def restore_all_deleted_backups(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_security_admin),
 ):
-    _require_admin(current_user)
     count = restore_all_backups(db, current_user.email)
     return {
         **_serialize_security(db),
@@ -285,9 +284,8 @@ def restore_all_deleted_backups(
 def restore_deleted_backup_item(
     backup_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_security_admin),
 ):
-    _require_admin(current_user)
     try:
         backup = restore_single_backup(db, backup_id, current_user.email)
     except LookupError as exc:
@@ -309,9 +307,8 @@ def restore_deleted_backup_item(
 @router.get("/blocked-ips")
 def get_blocked_ips_list(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_security_admin),
 ):
-    _require_admin(current_user)
     return list_banned_ips(db=db)
 
 
@@ -319,9 +316,8 @@ def get_blocked_ips_list(
 def unban_single_ip(
     ip_address: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_security_admin),
 ):
-    _require_admin(current_user)
     removed = unban_ip(ip_address.strip(), db=db)
     return {"message": f"Unbanned {ip_address}", "removed": removed}
 
@@ -329,8 +325,7 @@ def unban_single_ip(
 @router.post("/blocked-ips/clear")
 def clear_all_banned_ips(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_security_admin),
 ):
-    _require_admin(current_user)
     removed = unban_ip(None, db=db)
     return {"message": "Cleared all banned IPs", "removed": removed}

@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     API_V1_STR: str = "/api/v1"
     ENVIRONMENT: str = "development"
     CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
+    TRUST_CLOUDFLARE_HEADERS: bool = False
     
     # JWT Authentication
     SECRET_KEY: str = "local-development-only-change-before-deploy"

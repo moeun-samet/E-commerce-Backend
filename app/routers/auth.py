@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from app.core.cache import cache_get, cache_set, invalidate_user_cache
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import create_access_token, decode_access_token, verify_password, get_password_hash
 from app.models.user import User, UserRole
@@ -34,6 +35,7 @@ from app.services.telegram_security_service import (
     clear_failed_logins,
     extract_trusted_client_ip,
     record_failed_login,
+    record_unauthorized_access,
     send_security_alert,
 )
 from typing import Optional
@@ -195,11 +197,18 @@ def require_any_permission(*tab_keys: str):
         return current_user
     return _dep
 
-def require_staff(current_user: User = Depends(get_current_user)) -> User:
+def require_staff(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> User:
     if current_user.role not in [UserRole.ADMIN.value, UserRole.CASHIER.value]:
-        send_security_alert(
-            "🚨 Unauthorized Staff Endpoint Access",
-            {"User Email": current_user.email, "Role": current_user.role},
+        record_unauthorized_access(
+            request=request,
+            user=current_user,
+            endpoint=request.url.path or "/staff",
+            alert_title="🚨 Unauthorized Staff Endpoint Access",
+            db=db,
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -207,11 +216,18 @@ def require_staff(current_user: User = Depends(get_current_user)) -> User:
         )
     return current_user
 
-def require_admin(current_user: User = Depends(get_current_user)) -> User:
+def require_admin(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> User:
     if current_user.role != UserRole.ADMIN.value:
-        send_security_alert(
-            "🚨 Unauthorized Admin Endpoint Access",
-            {"User Email": current_user.email, "Role": current_user.role},
+        record_unauthorized_access(
+            request=request,
+            user=current_user,
+            endpoint=request.url.path or "/admin",
+            alert_title="🚨 Unauthorized Admin Endpoint Access",
+            db=db,
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -391,11 +407,21 @@ def user_login(request: LoginRequest, http_request: Request, db: Session = Depen
         user=UserResponse.model_validate(user)
     )
 
+_BLOCKED_PROD_EMAIL_DOMAINS = (
+    "example.com",
+    "example.org",
+    "example.net",
+    "test.com",
+    "invalid",
+    "localhost",
+)
+
+
 @router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
 def user_register(request: RegisterRequest, http_request: Request, db: Session = Depends(get_db)):
     """Register a new customer account."""
     client_ip = _extract_client_ip(http_request)
-    retry_secs = check_rate_limit("register", client_ip, max_hits=5, window_seconds=900)
+    retry_secs = check_rate_limit("register", client_ip, max_hits=3, window_seconds=1800)
     if retry_secs:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -407,6 +433,13 @@ def user_register(request: RegisterRequest, http_request: Request, db: Session =
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Please provide a valid email address"
         )
+    if settings.ENVIRONMENT.strip().lower() == "production":
+        email_domain = email_clean.rsplit("@", 1)[-1]
+        if email_domain in _BLOCKED_PROD_EMAIL_DOMAINS or email_domain.endswith((".example", ".test", ".invalid", ".local")):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Please use a real email address to register"
+            )
     if not request.password or len(request.password.strip()) < 6:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -664,7 +697,7 @@ def update_profile(
 @router.get("/users", response_model=list[UserResponse])
 def list_users(
     role: Optional[str] = None,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Get all users/staff (Admin only)."""
@@ -678,7 +711,8 @@ def list_users(
 @router.post("/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 def create_user(
     request: CreateUserRequest,
-    current_user: User = Depends(get_current_user),
+    http_request: Request,
+    current_user: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Create new staff or user account (Admin only)."""
@@ -703,30 +737,23 @@ def create_user(
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
-    _record_login_activity(
-        db,
-        http_request,
-        email_clean,
-        new_user,
-        "register",
-        "success",
-        telemetry=request,
-        telegram_title=None,
-        notify_if_vpn_title="⚠️ Customer Signup with VPN / Proxy Detected",
-        telegram_details={
-            "User": f"{new_user.full_name} ({new_user.email})",
+    client_ip = _extract_client_ip(http_request)
+    send_security_alert(
+        "🛡️ Staff / User Account Created",
+        {
+            "Created Account": f"{new_user.full_name or new_user.email} ({new_user.email})",
             "Role": new_user.role,
+            "Created By": current_user.email,
             "IP Address": client_ip,
-            "Device": (http_request.headers.get("user-agent") or "")[:120],
         },
     )
-    return UserResponse.from_orm(new_user)
+    return UserResponse.model_validate(new_user)
 
 @router.put("/users/{user_id}", response_model=UserResponse)
 def update_user(
     user_id: int,
     request: UpdateUserRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Update staff user info or role (Admin only)."""
@@ -789,7 +816,7 @@ def update_user(
 @router.delete("/users/{user_id}")
 def delete_user(
     user_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
     """🔒 Protected: Delete or deactivate staff/user (Admin only)."""
@@ -896,7 +923,7 @@ def report_session_open(
 def get_login_activity_logs(
     limit: int = 150,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     """Admin-only endpoint: List recent login activity logs."""
     if current_user.role != UserRole.ADMIN.value:

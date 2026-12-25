@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -17,7 +17,10 @@ from app.services.google_sheets_service import (
     pull_catalog_from_sheet,
     sync_all_data_to_sheet,
 )
-from app.services.telegram_security_service import send_security_alert
+from app.services.telegram_security_service import (
+    record_unauthorized_access,
+    send_security_alert,
+)
 
 router = APIRouter(prefix="/storage-settings", tags=["Storage Settings"])
 
@@ -42,20 +45,31 @@ def _serialize_setting(setting) -> dict:
     }
 
 
-def _require_admin(current_user: User) -> None:
+def _require_storage_admin(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> User:
     if current_user.role != UserRole.ADMIN.value:
+        record_unauthorized_access(
+            request=request,
+            user=current_user,
+            endpoint=request.url.path or "/storage-settings",
+            alert_title="🚨 Unauthorized Storage Settings Access",
+            db=db,
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin permission required",
         )
+    return current_user
 
 
 @router.get("")
 def get_storage_settings(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_storage_admin),
 ):
-    _require_admin(current_user)
     setting = get_or_create_storage_setting(db)
     return _serialize_setting(setting)
 
@@ -64,9 +78,8 @@ def get_storage_settings(
 def update_storage_settings(
     payload: StorageSettingsUpdateRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_storage_admin),
 ):
-    _require_admin(current_user)
     setting = get_or_create_storage_setting(db)
 
     raw_url = (payload.google_sheet_url or "").strip()
@@ -127,9 +140,8 @@ def update_storage_settings(
 @router.post("/sync")
 def sync_storage_now(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_storage_admin),
 ):
-    _require_admin(current_user)
     setting = get_or_create_storage_setting(db)
     if not setting.google_sheet_id:
         raise HTTPException(
@@ -165,9 +177,8 @@ def sync_storage_now(
 @router.post("/pull")
 def pull_from_google_sheet(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_require_storage_admin),
 ):
-    _require_admin(current_user)
     setting = get_or_create_storage_setting(db)
     if not setting.google_sheet_id:
         raise HTTPException(

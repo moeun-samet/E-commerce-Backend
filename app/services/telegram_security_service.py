@@ -56,6 +56,16 @@ SCANNER_UA_SIGNATURES = (
 )
 
 
+def _parse_valid_ip(raw_ip: str) -> Optional[str]:
+    cleaned = (raw_ip or "").strip()
+    if not cleaned:
+        return None
+    try:
+        return str(ipaddress.ip_address(cleaned))
+    except ValueError:
+        return None
+
+
 def _is_public_ip(raw_ip: str) -> bool:
     try:
         addr = ipaddress.ip_address(raw_ip)
@@ -64,24 +74,49 @@ def _is_public_ip(raw_ip: str) -> bool:
         return False
 
 
+def _trust_cloudflare_headers() -> bool:
+    raw_env = os.getenv("TRUST_CLOUDFLARE_HEADERS")
+    if raw_env is not None:
+        return raw_env.strip().lower() in ("1", "true", "yes", "on")
+    try:
+        from app.core.config import settings
+        return bool(getattr(settings, "TRUST_CLOUDFLARE_HEADERS", False))
+    except Exception:
+        return False
+
+
 def extract_trusted_client_ip(request) -> str:
-    """Extract client IP without trusting spoofed leftmost X-Forwarded-For values."""
-    for header in ("cf-connecting-ip", "true-client-ip", "x-real-ip"):
-        val = (request.headers.get(header) or "").strip()
-        if val:
-            return val
-    forwarded = (request.headers.get("x-forwarded-for") or "").strip()
+    """Extract client IP without trusting spoofable client headers.
+
+    Behind Render (without Cloudflare), X-Real-IP / CF-Connecting-IP can be forged
+    by clients, whereas the edge proxy appends the true peer IP on the right side
+    of X-Forwarded-For. Only trust Cloudflare headers when TRUST_CLOUDFLARE_HEADERS=true.
+    """
+    if request is None:
+        return "unknown"
+
+    headers = getattr(request, "headers", None) or {}
+    if _trust_cloudflare_headers():
+        for header in ("cf-connecting-ip", "true-client-ip"):
+            valid = _parse_valid_ip(headers.get(header) or "")
+            if valid:
+                return valid
+
+    forwarded = (headers.get("x-forwarded-for") or "").strip()
     if forwarded:
-        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+        parts = [ip for ip in (_parse_valid_ip(p) for p in forwarded.split(",")) if ip]
         if len(parts) == 1:
             return parts[0]
-        # Behind Render / cloud proxy, proxy appends the real peer IP on the right
-        for candidate in reversed(parts):
-            if _is_public_ip(candidate):
-                return candidate
-        return parts[-1]
+        if parts:
+            # Behind Render / cloud proxy, proxy appends the real peer IP on the right
+            for candidate in reversed(parts):
+                if _is_public_ip(candidate):
+                    return candidate
+            return parts[-1]
+
     if getattr(request, "client", None) and request.client.host:
-        return request.client.host
+        valid_host = _parse_valid_ip(request.client.host)
+        return valid_host or request.client.host
     return "unknown"
 
 
@@ -694,3 +729,109 @@ def clear_failed_logins(ip: str, email: str) -> None:
         _FAILED_ATTEMPTS.pop(f"email:{email.lower()}", None)
         _BLOCKED_UNTIL.pop(f"ip:{ip}", None)
         _BLOCKED_UNTIL.pop(f"email:{email.lower()}", None)
+
+
+def record_unauthorized_access(
+    request,
+    user,
+    endpoint: str,
+    alert_title: str,
+    db=None,
+) -> Dict[str, bool]:
+    """Alert on unauthorized privileged access and auto-ban / revoke on repeat probes.
+
+    - 3rd unauthorized Admin/Staff hit in 5 min (by IP or user): revoke user's JWTs and ban IP for 24h.
+    - 5th unauthorized Admin/Staff hit in 15 min by a customer account (even across rotated VPN IPs):
+      auto-suspend the customer account as well.
+    """
+    client_ip = extract_trusted_client_ip(request)
+    headers = getattr(request, "headers", None) or {}
+    user_agent = (headers.get("user-agent") or "")[:160]
+    user_id = getattr(user, "id", None)
+    user_email = getattr(user, "email", "unknown")
+    user_role = getattr(user, "role", "unknown")
+
+    ip_triggered = bool(
+        client_ip != "unknown"
+        and check_rate_limit("unauth_priv_ip", client_ip, max_hits=2, window_seconds=300)
+    )
+    user_triggered = bool(
+        user_id is not None
+        and check_rate_limit("unauth_priv_user", str(user_id), max_hits=2, window_seconds=300)
+    )
+    severe_customer_triggered = bool(
+        user_id is not None
+        and user_role == "customer"
+        and check_rate_limit("unauth_priv_customer_severe", str(user_id), max_hits=4, window_seconds=900)
+    )
+
+    revoked = False
+    suspended = False
+    banned = False
+
+    if (ip_triggered or user_triggered or severe_customer_triggered) and db is not None and user_id is not None:
+        try:
+            from app.core.cache import invalidate_user_cache
+            from app.models.user import User
+
+            db_user = db.query(User).filter(User.id == user_id).first()
+            if db_user is not None:
+                db_user.token_version = int(db_user.token_version or 1) + 1
+                revoked = True
+                if severe_customer_triggered and db_user.role == "customer" and db_user.is_active:
+                    db_user.is_active = False
+                    suspended = True
+                db.commit()
+                invalidate_user_cache(user_id)
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+
+    if ip_triggered or user_triggered or severe_customer_triggered:
+        if client_ip not in ("unknown", "127.0.0.1", "::1"):
+            ban_attacker_ip(
+                client_ip,
+                reason=f"Repeated unauthorized privileged access ({endpoint} by {user_email})",
+                path=endpoint,
+                user_agent=user_agent,
+                duration_seconds=86400,
+                db=db,
+            )
+            banned = True
+
+    actions = ["403 Blocked"]
+    if revoked:
+        actions.append("JWT Revoked")
+    if banned:
+        actions.append("IP Banned 24h")
+    if suspended:
+        actions.append("Customer Account Auto-Suspended")
+
+    send_security_alert(
+        alert_title,
+        {
+            "User Email": user_email,
+            "Role": user_role,
+            "Endpoint": endpoint,
+            "IP Address": client_ip if client_ip != "unknown" else None,
+            "Device": user_agent[:120] or None,
+            "Action": " + ".join(actions),
+        },
+    )
+
+    if suspended:
+        send_security_alert(
+            "🔒 Attacker Customer Account Auto-Suspended",
+            {
+                "User Email": user_email,
+                "IP Address": client_ip,
+                "Endpoint": endpoint,
+                "Reason": "5+ unauthorized Admin/Staff probes in 15m",
+                "Action": "Account deactivated + all JWT sessions revoked",
+            },
+        )
+
+    return {"revoked": revoked, "banned": banned, "suspended": suspended}
+

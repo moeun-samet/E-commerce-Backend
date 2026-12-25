@@ -1,0 +1,181 @@
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.core.config import settings
+from app.core.database import Base
+from app.models.blocked_ip import BlockedIP
+from app.models.user import User, UserRole
+from app.routers.auth import create_user, user_register
+from app.schemas.auth import CreateUserRequest, RegisterRequest
+from app.services import telegram_security_service as sec
+
+
+def _fake_request(headers=None, host="10.0.0.5", path="/api/v1/security-settings"):
+    return SimpleNamespace(
+        headers={k.lower(): v for k, v in (headers or {}).items()},
+        client=SimpleNamespace(host=host),
+        url=SimpleNamespace(path=path),
+    )
+
+
+class SecurityHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine("sqlite://")
+        Base.metadata.create_all(bind=self.engine)
+        self.session = sessionmaker(bind=self.engine)()
+        with sec._LOCK:
+            sec._RATE_BUCKETS.clear()
+            sec._BANNED_IPS.clear()
+            sec._FAILED_ATTEMPTS.clear()
+            sec._BLOCKED_UNTIL.clear()
+
+    def tearDown(self):
+        self.session.close()
+        self.engine.dispose()
+
+    def test_extract_client_ip_ignores_spoofed_headers_on_render(self):
+        req = _fake_request(
+            headers={
+                "X-Real-IP": "9.9.9.9",
+                "CF-Connecting-IP": "8.8.8.8",
+                "True-Client-IP": "7.7.7.7",
+                "X-Forwarded-For": "1.2.3.4, 138.199.22.104, 10.0.0.1",
+            }
+        )
+        with patch.dict(os.environ, {"TRUST_CLOUDFLARE_HEADERS": "false"}):
+            self.assertEqual(sec.extract_trusted_client_ip(req), "138.199.22.104")
+
+    def test_extract_client_ip_respects_cf_header_only_when_enabled(self):
+        req = _fake_request(
+            headers={
+                "CF-Connecting-IP": "203.0.113.55",
+                "X-Forwarded-For": "1.2.3.4, 138.199.22.104",
+            }
+        )
+        with patch.dict(os.environ, {"TRUST_CLOUDFLARE_HEADERS": "true"}):
+            self.assertEqual(sec.extract_trusted_client_ip(req), "203.0.113.55")
+
+    def test_extract_client_ip_ignores_malformed_ip_header(self):
+        req = _fake_request(
+            headers={
+                "X-Forwarded-For": "not-an-ip, 198.51.100.77",
+            }
+        )
+        self.assertEqual(sec.extract_trusted_client_ip(req), "198.51.100.77")
+
+    @patch.object(sec, "send_security_alert")
+    @patch("app.services.location_service.enrich_blocked_ip_async")
+    def test_unauthorized_privileged_probes_revoke_ban_and_suspend_customer(
+        self, _mock_enrich, _mock_alert
+    ):
+        customer = User(
+            email="attacker@test-domain.com",
+            full_name="Attacker",
+            role=UserRole.CUSTOMER.value,
+            is_active=True,
+            token_version=1,
+        )
+        self.session.add(customer)
+        self.session.commit()
+        self.session.refresh(customer)
+
+        req_ip1 = _fake_request(
+            headers={
+                "X-Forwarded-For": "138.199.22.104",
+                "User-Agent": "curl/7.88.1",
+            }
+        )
+
+        # Hits 1 & 2: alert only, no ban/revoke yet
+        r1 = sec.record_unauthorized_access(req_ip1, customer, "/api/v1/security-settings", "Alert", db=self.session)
+        r2 = sec.record_unauthorized_access(req_ip1, customer, "/api/v1/security-settings", "Alert", db=self.session)
+        self.assertFalse(r1["banned"] or r1["revoked"])
+        self.assertFalse(r2["banned"] or r2["revoked"])
+
+        # Hit 3: revokes JWT token and bans IP for 24h
+        r3 = sec.record_unauthorized_access(req_ip1, customer, "/api/v1/security-settings", "Alert", db=self.session)
+        self.assertTrue(r3["banned"])
+        self.assertTrue(r3["revoked"])
+        self.assertFalse(r3["suspended"])
+        self.session.refresh(customer)
+        self.assertEqual(customer.token_version, 2)
+        self.assertTrue(customer.is_active)
+        self.assertIsNotNone(sec.is_ip_banned("138.199.22.104", db=self.session))
+        self.assertEqual(self.session.query(BlockedIP).filter_by(ip_address="138.199.22.104").count(), 1)
+
+        # Hits 4 & 5 from rotated VPN IPs: auto-suspends the abusive customer account
+        req_ip2 = _fake_request(headers={"X-Forwarded-For": "198.51.100.12"})
+        req_ip3 = _fake_request(headers={"X-Forwarded-For": "198.51.100.13"})
+        sec.record_unauthorized_access(req_ip2, customer, "/api/v1/security-settings", "Alert", db=self.session)
+        r5 = sec.record_unauthorized_access(req_ip3, customer, "/api/v1/security-settings", "Alert", db=self.session)
+        self.assertTrue(r5["suspended"])
+        self.session.refresh(customer)
+        self.assertFalse(customer.is_active)
+
+    @patch.object(sec, "send_security_alert")
+    @patch("app.services.location_service.enrich_blocked_ip_async")
+    def test_cashier_is_not_auto_suspended_on_admin_probe(self, _mock_enrich, _mock_alert):
+        cashier = User(
+            email="cashier@shop.com",
+            full_name="Cashier",
+            role=UserRole.CASHIER.value,
+            is_active=True,
+            token_version=1,
+        )
+        self.session.add(cashier)
+        self.session.commit()
+        self.session.refresh(cashier)
+
+        for idx in range(5):
+            req = _fake_request(headers={"X-Forwarded-For": f"198.51.100.{20 + idx}"})
+            res = sec.record_unauthorized_access(req, cashier, "/api/v1/security-settings", "Alert", db=self.session)
+            self.assertFalse(res["suspended"])
+
+        self.session.refresh(cashier)
+        self.assertTrue(cashier.is_active)
+
+    @patch("app.routers.auth.send_security_alert")
+    def test_create_user_succeeds_without_name_error(self, mock_alert):
+        admin = User(
+            email="admin@shop.com",
+            full_name="Boss",
+            role=UserRole.ADMIN.value,
+            is_active=True,
+        )
+        self.session.add(admin)
+        self.session.commit()
+        self.session.refresh(admin)
+
+        payload = CreateUserRequest(
+            email="newcashier@shop.com",
+            password="strongpassword123",
+            full_name="New Cashier",
+            role="cashier",
+        )
+        http_req = _fake_request(headers={"X-Forwarded-For": "203.0.113.10"})
+        created = create_user(payload, http_req, current_user=admin, db=self.session)
+        self.assertEqual(created.email, "newcashier@shop.com")
+        self.assertEqual(created.role, "cashier")
+        mock_alert.assert_called_once()
+
+    def test_register_blocks_dummy_domains_in_production(self):
+        payload = RegisterRequest(
+            email="i55admin@example.com",
+            password="password123",
+            full_name="I55 Admin",
+        )
+        http_req = _fake_request(headers={"X-Forwarded-For": "203.0.113.20"})
+        with patch.object(settings, "ENVIRONMENT", "production"):
+            with self.assertRaises(HTTPException) as exc:
+                user_register(payload, http_req, db=self.session)
+            self.assertEqual(exc.exception.status_code, 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

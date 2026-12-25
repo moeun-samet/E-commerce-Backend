@@ -6,7 +6,7 @@ from app.core.cache import cache_get, cache_set, invalidate_catalog_cache
 from app.core.database import get_db
 from app.models.category import Category
 from app.schemas.category import CategoryCreate, CategoryUpdate, CategoryResponse
-from app.routers.auth import get_current_user, require_permission
+from app.routers.auth import require_admin, require_permission
 from app.models.user import User, UserRole
 from app.services.backup_restore_service import protect_or_archive_delete
 from app.services.telegram_security_service import send_security_alert
@@ -104,7 +104,7 @@ def update_category(
 def delete_category(
     category_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_admin)
 ):
     """🔒 Protected endpoint: Delete category (Admin only)."""
     if current_user.role != UserRole.ADMIN.value:

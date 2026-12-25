@@ -146,18 +146,30 @@ app = FastAPI(
 
 _HONEYPOT_PATHS = (
     "/.env",
+    "/.env.local",
+    "/.env.production",
+    "/.env.bak",
     "/.git",
     "/.aws",
     "/.ssh",
+    "/id_rsa",
     "/wp-admin",
     "/wp-login",
     "/wp-content",
+    "/wp-config",
     "/phpmyadmin",
     "/pma",
     "/config.php",
+    "/config.json",
+    "/config.yml",
+    "/docker-compose.yml",
+    "/backup.sql",
+    "/dump.sql",
+    "/database.sql",
     "/xmlrpc.php",
     "/admin.php",
     "/shell.php",
+    "/vendor/phpunit",
     "/actuator",
     "/cgi-bin",
     "/etc/passwd",
@@ -165,6 +177,11 @@ _HONEYPOT_PATHS = (
     "/.well-known/security",
     "/.htaccess",
     "/.htpasswd",
+    "/debug/default",
+    "/console",
+    "/solr/",
+    "/telescope",
+    "/graphql",
 )
 
 _EXPLOIT_SIGNATURES = (
@@ -402,6 +419,22 @@ async def security_guard_middleware(request: Request, call_next):
                 path_lower,
             )
 
+    if response.status_code == 403 and path_lower.startswith("/api/"):
+        if check_rate_limit("403_probe", client_ip, max_hits=5, window_seconds=300):
+            with SessionLocal() as sec_db:
+                ban_attacker_ip(
+                    client_ip,
+                    reason="Repeated 403 Forbidden probing (6+ hits/5m)",
+                    path=request.url.path,
+                    user_agent=user_agent,
+                    duration_seconds=86400,
+                    db=sec_db,
+                )
+            return _apply_security_headers(
+                JSONResponse(status_code=403, content={"detail": "Access denied"}),
+                path_lower,
+            )
+
     return _apply_security_headers(response, path_lower)
 
 
@@ -457,6 +490,6 @@ def root():
         "database": "PostgreSQL",
         "cloud_storage": "Cloudinary" if settings.CLOUDINARY_CLOUD_NAME else "Not configured",
         "auth": "Google OAuth 2.0 & Admin JWT",
-        "docs": "/docs",
+        "docs": None if _hide_public_docs else "/docs",
         "status": "Online"
     }

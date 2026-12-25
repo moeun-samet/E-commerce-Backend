@@ -39,13 +39,37 @@ class SecurityHardeningTests(unittest.TestCase):
         self.session.close()
         self.engine.dispose()
 
-    def test_extract_client_ip_ignores_spoofed_headers_on_render(self):
+    def test_extract_client_ip_ignores_spoofed_headers_when_not_on_render(self):
         req = _fake_request(
             headers={
                 "X-Real-IP": "9.9.9.9",
                 "CF-Connecting-IP": "8.8.8.8",
                 "True-Client-IP": "7.7.7.7",
                 "X-Forwarded-For": "1.2.3.4, 138.199.22.104, 10.0.0.1",
+            }
+        )
+        with patch.dict(os.environ, {"TRUST_CLOUDFLARE_HEADERS": "false"}, clear=False):
+            self.assertEqual(sec.extract_trusted_client_ip(req), "138.199.22.104")
+
+    def test_extract_client_ip_uses_cf_connecting_ip_automatically_on_render(self):
+        req = _fake_request(
+            headers={
+                "X-Real-IP": "9.9.9.9",
+                "CF-Connecting-IP": "110.74.200.15",
+                "X-Forwarded-For": "110.74.200.15, 172.69.181.132, 10.0.0.1",
+            }
+        )
+        env = dict(os.environ)
+        env.pop("TRUST_CLOUDFLARE_HEADERS", None)
+        env["RENDER"] = "true"
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(sec.extract_trusted_client_ip(req), "110.74.200.15")
+
+    def test_extract_client_ip_skips_cloudflare_edge_ip_in_xff_fallback(self):
+        req = _fake_request(
+            headers={
+                "X-Real-IP": "9.9.9.9",
+                "X-Forwarded-For": "138.199.22.104, 172.70.143.235, 10.0.0.1",
             }
         )
         with patch.dict(os.environ, {"TRUST_CLOUDFLARE_HEADERS": "false"}):
@@ -68,6 +92,22 @@ class SecurityHardeningTests(unittest.TestCase):
             }
         )
         self.assertEqual(sec.extract_trusted_client_ip(req), "198.51.100.77")
+
+    @patch("app.services.location_service.enrich_blocked_ip_async")
+    def test_render_never_bans_cloudflare_edge_but_still_bans_warp_vpn(self, _mock_enrich):
+        env = dict(os.environ)
+        env.pop("TRUST_CLOUDFLARE_HEADERS", None)
+        env["RENDER"] = "true"
+        with patch.dict(os.environ, env, clear=True):
+            # Cloudflare edge proxy IP (like 172.70.143.235) must not be banned
+            sec.ban_attacker_ip("172.70.143.235", reason="edge test", db=self.session)
+            self.assertIsNone(sec.is_ip_banned("172.70.143.235", db=self.session))
+
+            # Cloudflare WARP client IP (104.28.x.x) and regular VPNs MUST still be banned
+            sec.ban_attacker_ip("104.28.1.50", reason="warp attacker", db=self.session)
+            self.assertIsNotNone(sec.is_ip_banned("104.28.1.50", db=self.session))
+            sec.ban_attacker_ip("138.199.22.104", reason="vpn attacker", db=self.session)
+            self.assertIsNotNone(sec.is_ip_banned("138.199.22.104", db=self.session))
 
     @patch.object(sec, "send_security_alert")
     @patch("app.services.location_service.enrich_blocked_ip_async")

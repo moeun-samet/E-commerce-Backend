@@ -56,6 +56,35 @@ SCANNER_UA_SIGNATURES = (
 )
 
 
+_CLOUDFLARE_EDGE_NETWORKS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "173.245.48.0/20",
+        "103.21.244.0/22",
+        "103.22.200.0/22",
+        "103.31.4.0/22",
+        "141.101.64.0/18",
+        "108.162.192.0/18",
+        "190.93.240.0/20",
+        "188.114.96.0/20",
+        "197.234.240.0/22",
+        "198.41.128.0/17",
+        "162.158.0.0/15",
+        "104.16.0.0/13",
+        "104.24.0.0/14",
+        "172.64.0.0/13",
+        "131.0.72.0/22",
+        "2400:cb00::/32",
+        "2606:4700::/32",
+        "2803:f800::/32",
+        "2405:b500::/32",
+        "2405:8100::/32",
+        "2a06:98c0::/29",
+        "2c0f:f248::/32",
+    )
+)
+
+
 def _parse_valid_ip(raw_ip: str) -> Optional[str]:
     cleaned = (raw_ip or "").strip()
     if not cleaned:
@@ -74,10 +103,21 @@ def _is_public_ip(raw_ip: str) -> bool:
         return False
 
 
+def _is_cloudflare_edge_ip(raw_ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(raw_ip)
+        return any(addr in net for net in _CLOUDFLARE_EDGE_NETWORKS)
+    except ValueError:
+        return False
+
+
 def _trust_cloudflare_headers() -> bool:
     raw_env = os.getenv("TRUST_CLOUDFLARE_HEADERS")
     if raw_env is not None:
         return raw_env.strip().lower() in ("1", "true", "yes", "on")
+    # Render's edge runs on Cloudflare and authoritatively overwrites CF-Connecting-IP / True-Client-IP
+    if bool(os.getenv("RENDER")):
+        return True
     try:
         from app.core.config import settings
         return bool(getattr(settings, "TRUST_CLOUDFLARE_HEADERS", False))
@@ -86,11 +126,12 @@ def _trust_cloudflare_headers() -> bool:
 
 
 def extract_trusted_client_ip(request) -> str:
-    """Extract client IP without trusting spoofable client headers.
+    """Extract real client IP without trusting spoofable X-Real-IP headers.
 
-    Behind Render (without Cloudflare), X-Real-IP / CF-Connecting-IP can be forged
-    by clients, whereas the edge proxy appends the true peer IP on the right side
-    of X-Forwarded-For. Only trust Cloudflare headers when TRUST_CLOUDFLARE_HEADERS=true.
+    On Render (whose edge runs on Cloudflare) or when TRUST_CLOUDFLARE_HEADERS=true,
+    CF-Connecting-IP / True-Client-IP are overwritten by Cloudflare's edge and hold
+    the true client IP. When falling back to X-Forwarded-For, skip internal and
+    Cloudflare edge proxy IPs so we never mistake Render's proxy for the client.
     """
     if request is None:
         return "unknown"
@@ -108,7 +149,10 @@ def extract_trusted_client_ip(request) -> str:
         if len(parts) == 1:
             return parts[0]
         if parts:
-            # Behind Render / cloud proxy, proxy appends the real peer IP on the right
+            # Walk right-to-left skipping internal hops and Cloudflare edge proxy IPs
+            for candidate in reversed(parts):
+                if _is_public_ip(candidate) and not _is_cloudflare_edge_ip(candidate):
+                    return candidate
             for candidate in reversed(parts):
                 if _is_public_ip(candidate):
                     return candidate
@@ -463,6 +507,8 @@ def is_ip_banned(ip: str, db=None) -> Optional[Tuple[str, int]]:
     """Return (reason, remaining_seconds) if IP is currently auto-banned."""
     if not ip or ip == "unknown":
         return None
+    if _trust_cloudflare_headers() and _is_cloudflare_edge_ip(ip):
+        return None
     _sync_bans_from_db_if_needed(db)
     now = time.time()
     with _LOCK:
@@ -502,6 +548,8 @@ def ban_attacker_ip(
 ) -> None:
     """Immediately ban an attacker/scanner IP in memory + DB and notify Telegram."""
     if not ip or ip in ("unknown", "127.0.0.1", "::1"):
+        return
+    if _trust_cloudflare_headers() and _is_cloudflare_edge_ip(ip):
         return
     now = time.time()
     expires_at = now + duration_seconds

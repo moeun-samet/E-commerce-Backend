@@ -263,6 +263,42 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertEqual(customer.token_version, 2)
         self.assertIsNotNone(sec.is_ip_banned("104.22.66.118", db=self.session))
 
+    @patch("app.routers.auth.send_security_alert")
+    @patch("app.routers.auth.check_vpn_or_hosting_ip", return_value=(True, "Datacamp Limited", "Tokyo, Japan"))
+    def test_register_blocks_vpn_and_hosting_ips_in_production(self, _mock_vpn, mock_alert):
+        payload = RegisterRequest(
+            email="i283.tester@gmail.com",
+            password="password123",
+            full_name="I283 Tester",
+        )
+        http_req = _fake_request(
+            headers={"X-Forwarded-For": "138.199.22.104", "User-Agent": "Mozilla/5.0"},
+            path="/api/v1/auth/register",
+        )
+        with patch.object(settings, "ENVIRONMENT", "production"):
+            with self.assertRaises(HTTPException) as exc:
+                user_register(payload, http_req, db=self.session)
+            self.assertEqual(exc.exception.status_code, 403)
+        self.assertEqual(self.session.query(User).filter_by(email="i283.tester@gmail.com").count(), 0)
+        mock_alert.assert_called_once()
+
+    @patch("app.routers.auth._record_login_activity")
+    @patch("app.routers.auth.check_vpn_or_hosting_ip", return_value=(False, "Viettel Cambodia", "Phnom Penh, Cambodia"))
+    def test_register_allows_normal_residential_ip_in_production(self, _mock_vpn, _mock_log):
+        payload = RegisterRequest(
+            email="realcustomer@gmail.com",
+            password="password123",
+            full_name="Real Customer",
+        )
+        http_req = _fake_request(
+            headers={"X-Forwarded-For": "110.74.200.15", "User-Agent": "Mozilla/5.0"},
+            path="/api/v1/auth/register",
+        )
+        with patch.object(settings, "ENVIRONMENT", "production"):
+            resp = user_register(payload, http_req, db=self.session)
+        self.assertEqual(resp.user.email, "realcustomer@gmail.com")
+        self.assertEqual(resp.user.role, UserRole.CUSTOMER.value)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,7 @@ from app.schemas.auth import (
 from app.services.auth_service import verify_google_token
 from app.services.location_service import (
     build_maps_url,
+    check_vpn_or_hosting_ip,
     enrich_activity_log_async,
     sanitize_coordinates,
 )
@@ -454,7 +455,8 @@ def user_register(request: RegisterRequest, http_request: Request, db: Session =
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Please provide a valid email address"
         )
-    if settings.ENVIRONMENT.strip().lower() == "production" or bool(os.getenv("RENDER")):
+    is_prod_or_render = settings.ENVIRONMENT.strip().lower() == "production" or bool(os.getenv("RENDER"))
+    if is_prod_or_render:
         email_domain = email_clean.rsplit("@", 1)[-1]
         if email_domain in _BLOCKED_PROD_EMAIL_DOMAINS or email_domain.endswith((".example", ".test", ".invalid", ".local")):
             raise HTTPException(
@@ -466,6 +468,36 @@ def user_register(request: RegisterRequest, http_request: Request, db: Session =
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Password must be at least 6 characters"
         )
+    if is_prod_or_render:
+        is_vpn_ip, vpn_isp, vpn_loc = check_vpn_or_hosting_ip(client_ip)
+        if is_vpn_ip:
+            user_agent = (http_request.headers.get("user-agent") or "")[:160]
+            auto_banned = False
+            if check_rate_limit("vpn_register_block", client_ip, max_hits=2, window_seconds=900):
+                ban_attacker_ip(
+                    client_ip,
+                    reason=f"Repeated VPN/Proxy registration attempts ({vpn_isp or 'VPN'})",
+                    path=http_request.url.path,
+                    user_agent=user_agent,
+                    duration_seconds=86400,
+                    db=db,
+                )
+                auto_banned = True
+            send_security_alert(
+                "🚫 VPN / Proxy Registration Blocked",
+                {
+                    "Attempted Email": email_clean,
+                    "IP Address": client_ip,
+                    "VPN / ISP": vpn_isp or "VPN / Hosting IP",
+                    "Location": vpn_loc or None,
+                    "Device": user_agent[:120] or None,
+                    "Action": "403 Blocked + IP Banned 24h" if auto_banned else "403 Registration Rejected",
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Registration via VPN, Proxy, or Hosting IP is not allowed. Please turn off VPN and try again. (សូមបិទ VPN ឬ Proxy មុនពេលចុះឈ្មោះគណនី។)",
+            )
     
     existing = db.query(User).filter(User.email.ilike(email_clean)).first()
     if existing:

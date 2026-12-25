@@ -249,6 +249,21 @@ def lookup_ip_geo(ip: Optional[str]) -> Optional[Dict[str, object]]:
     return result
 
 
+def check_vpn_or_hosting_ip(ip: Optional[str]) -> Tuple[bool, str, str]:
+    """Return (is_vpn_or_hosting, isp, location_label) for a public IP.
+
+    Fails open (returns False) on private IPs or transient geo-lookup errors
+    so legitimate users are never blocked by upstream lookup outages.
+    """
+    geo = lookup_ip_geo(ip)
+    if not geo:
+        return False, "", ""
+    is_vpn = bool(geo.get("is_proxy_or_hosting"))
+    isp = str(geo.get("isp") or "")
+    loc = ", ".join(p for p in (geo.get("city"), geo.get("region"), geo.get("country")) if p)
+    return is_vpn, isp, loc
+
+
 def reverse_geocode_gps(lat: float, lng: float) -> Optional[str]:
     hit, cached = _get_cached_geocode(lat, lng)
     if hit:

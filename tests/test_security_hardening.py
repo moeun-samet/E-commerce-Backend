@@ -11,6 +11,7 @@ from app.core.config import settings
 from app.core.database import Base
 from app.models.blocked_ip import BlockedIP
 from app.models.deleted_backup import DeletedBackup
+from app.models.security_setting import SecuritySetting
 from app.models.user import User, UserRole
 from app.routers.auth import create_user, require_driver, user_register
 from app.routers.security import (
@@ -409,6 +410,47 @@ class SecurityHardeningTests(unittest.TestCase):
             _require_security_admin(req, db=self.session, current_user=customer)
         self.assertEqual(exc.exception.status_code, 403)
         mock_unauth.assert_called_once()
+
+    @patch("app.routers.security.send_security_alert")
+    def test_backups_cannot_be_deleted_while_auto_reload_is_on(self, mock_alert):
+        admin, backups = self._seed_admin_and_backups(3)
+        sec_setting = SecuritySetting(alerts_enabled=True, auto_reload_deleted_data=True)
+        self.session.add(sec_setting)
+        self.session.commit()
+
+        # Single delete blocked with 403
+        with self.assertRaises(HTTPException) as e1:
+            delete_single_backup(backups[0].id, db=self.session, current_user=admin)
+        self.assertEqual(e1.exception.status_code, 403)
+
+        # Delete selected blocked with 403
+        with self.assertRaises(HTTPException) as e2:
+            delete_selected_backups(
+                BulkDeleteBackupsRequest(ids=[backups[0].id, backups[1].id]),
+                db=self.session,
+                current_user=admin,
+            )
+        self.assertEqual(e2.exception.status_code, 403)
+
+        # Clear all blocked with 403 (both POST and DELETE)
+        with self.assertRaises(HTTPException) as e3:
+            clear_all_deleted_backups_post(db=self.session, current_user=admin)
+        self.assertEqual(e3.exception.status_code, 403)
+
+        with self.assertRaises(HTTPException) as e4:
+            clear_all_deleted_backups_delete(db=self.session, current_user=admin)
+        self.assertEqual(e4.exception.status_code, 403)
+
+        # All 3 backups remain untouched and alerts fired
+        self.assertEqual(self.session.query(DeletedBackup).count(), 3)
+        self.assertEqual(mock_alert.call_count, 4)
+
+        # Turning Auto-Reload OFF allows deletion again
+        sec_setting.auto_reload_deleted_data = False
+        self.session.commit()
+        resp = clear_all_deleted_backups_post(db=self.session, current_user=admin)
+        self.assertEqual(resp["deleted_count"], 3)
+        self.assertEqual(self.session.query(DeletedBackup).count(), 0)
 
 
 if __name__ == "__main__":

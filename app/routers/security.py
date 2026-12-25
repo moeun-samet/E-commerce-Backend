@@ -8,6 +8,7 @@ from app.models.security_setting import SecuritySetting
 from app.models.user import User, UserRole
 from app.routers.auth import get_current_user
 from app.services.backup_restore_service import (
+    is_auto_reload_enabled,
     restore_all_backups,
     restore_single_backup,
 )
@@ -300,12 +301,35 @@ def restore_all_deleted_backups(
     }
 
 
+def _ensure_auto_reload_disabled_for_vault_delete(
+    db: Session,
+    current_user: User,
+    action_label: str,
+) -> None:
+    if is_auto_reload_enabled(db):
+        send_security_alert(
+            "🛡️ ANTI-DELETE GUARD: Blocked Vault Deletion!",
+            {
+                "Action": action_label,
+                "Triggered By": current_user.email,
+                "Status": "Blocked because Auto-Reload Guard is ON",
+            },
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Auto-Reload Guard is ON. Turn OFF Auto-Reload Deleted Data before deleting backup records.",
+        )
+
+
 @router.post("/backups/delete-selected")
 def delete_selected_backups(
     payload: BulkDeleteBackupsRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(_require_security_admin),
 ):
+    _ensure_auto_reload_disabled_for_vault_delete(
+        db, current_user, "Delete Selected Vault Backups"
+    )
     unique_ids = list(
         dict.fromkeys(i for i in payload.ids if isinstance(i, int) and i > 0)
     )
@@ -345,6 +369,9 @@ def delete_selected_backups(
 
 
 def _clear_all_backups_impl(db: Session, current_user: User) -> dict:
+    _ensure_auto_reload_disabled_for_vault_delete(
+        db, current_user, "Clear All Vault Backups"
+    )
     deleted_count = db.query(DeletedBackup).delete(synchronize_session=False)
     db.commit()
 
@@ -410,6 +437,9 @@ def delete_single_backup(
     db: Session = Depends(get_db),
     current_user: User = Depends(_require_security_admin),
 ):
+    _ensure_auto_reload_disabled_for_vault_delete(
+        db, current_user, f"Delete Vault Backup #{backup_id}"
+    )
     backup = db.query(DeletedBackup).filter(DeletedBackup.id == backup_id).first()
     if not backup:
         raise HTTPException(

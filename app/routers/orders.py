@@ -628,14 +628,16 @@ def driver_decline_order(
 
 @router.get("/admin/all", response_model=List[OrderResponse])
 def get_all_orders_admin(
+    limit: int = Query(150, ge=1, le=500),
     current_user: User = Depends(require_any_permission("dispatcher", "pos", "kds")),
     db: Session = Depends(get_db)
 ):
-    """🔒 Protected: Admin / POS cashier views all orders."""
+    """🔒 Protected: Admin / POS cashier views recent orders."""
     return (
         db.query(Order)
         .options(selectinload(Order.items))
         .order_by(Order.created_at.desc())
+        .limit(limit)
         .all()
     )
 

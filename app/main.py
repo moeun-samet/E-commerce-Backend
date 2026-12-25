@@ -21,9 +21,10 @@ from app.routers import (
     storage_router,
     security_router
 )
-from app.core.cache import invalidate_user_cache
+from app.core.cache import cache_set_json_bytes, invalidate_user_cache
 from app.core.security import decode_access_token
 from app.models.user import User
+from app.routers.products import build_bootstrap_payload
 from app.services.location_service import notify_wake_opener_async, sanitize_coordinates
 from app.services.seed_data import migrate_and_seed
 from app.services.telegram_security_service import (
@@ -33,6 +34,7 @@ from app.services.telegram_security_service import (
     is_cli_script_ua,
     is_ip_banned,
     is_malicious_scanner_ua,
+    needs_ban_cache_sync,
     prewarm_telegram_connection,
     send_security_alert,
     send_security_alert_sync,
@@ -78,9 +80,15 @@ with engine.begin() as conn:
         if col_sql[0] not in blocked_cols:
             conn.execute(text(col_sql[1]))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_user_created ON orders (user_id, created_at DESC)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_created_at ON orders (created_at DESC)"))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_status ON orders (status)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_driver_status ON orders (driver_user_id, status)"))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_order_items_order_id ON order_items (order_id)"))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_products_is_featured ON products (is_featured)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_discount_cards_user_used ON discount_cards (user_id, is_used)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_login_logs_created_at ON login_activity_logs (created_at DESC)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_login_logs_email_created ON login_activity_logs (email, created_at DESC)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_login_logs_ip_created ON login_activity_logs (ip_address, created_at DESC)"))
 
 with SessionLocal() as db:
     migrate_and_seed(db)
@@ -89,6 +97,20 @@ _shutdown_lock = threading.Lock()
 _shutdown_notified = False
 _wake_opener_lock = threading.Lock()
 _awaiting_wake_opener = True
+
+
+def _prewarm_runtime_caches_async() -> None:
+    """Warm ban cache + catalog bootstrap bytes in background on startup."""
+    def _warm() -> None:
+        try:
+            with SessionLocal() as warm_db:
+                is_ip_banned("0.0.0.0", db=warm_db)
+                payload = build_bootstrap_payload(warm_db)
+                cache_set_json_bytes("catalog:bootstrap:v1", payload, ttl_seconds=60.0)
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, daemon=True, name="runtime-cache-prewarm").start()
 
 
 def _notify_server_shutdown_once(reason: str = "Render spin-down or restart") -> None:
@@ -118,6 +140,7 @@ async def lifespan(app_instance: FastAPI):
     with _wake_opener_lock:
         _awaiting_wake_opener = True
     prewarm_telegram_connection()
+    _prewarm_runtime_caches_async()
     send_security_alert(
         "🟢 Server Woke Up / Online",
         {
@@ -303,23 +326,32 @@ async def security_guard_middleware(request: Request, call_next):
             )
 
     is_unban_route = path_lower.startswith(f"{settings.API_V1_STR.lower()}/security-settings/blocked-ips")
-    with SessionLocal() as sec_db:
-        if not (is_unban_route and _has_admin_recovery_token(request, sec_db)):
-            ban_info = is_ip_banned(client_ip, db=sec_db)
-            if ban_info:
-                reason, rem_secs = ban_info
-                return _apply_security_headers(
-                    JSONResponse(
-                        status_code=403,
-                        content={
-                            "detail": f"Access denied: your IP is blocked ({reason}). Retry in {rem_secs}s.",
-                        },
-                    ),
-                    path_lower,
-                )
+    bypass_for_admin_recovery = False
+    if is_unban_route:
+        with SessionLocal() as rec_db:
+            bypass_for_admin_recovery = _has_admin_recovery_token(request, rec_db)
 
-            scanner_sig = is_malicious_scanner_ua(user_agent)
-            if scanner_sig:
+    if not bypass_for_admin_recovery:
+        if needs_ban_cache_sync():
+            with SessionLocal() as sync_db:
+                ban_info = is_ip_banned(client_ip, db=sync_db)
+        else:
+            ban_info = is_ip_banned(client_ip)
+        if ban_info:
+            reason, rem_secs = ban_info
+            return _apply_security_headers(
+                JSONResponse(
+                    status_code=403,
+                    content={
+                        "detail": f"Access denied: your IP is blocked ({reason}). Retry in {rem_secs}s.",
+                    },
+                ),
+                path_lower,
+            )
+
+        scanner_sig = is_malicious_scanner_ua(user_agent)
+        if scanner_sig:
+            with SessionLocal() as sec_db:
                 ban_attacker_ip(
                     client_ip,
                     reason=f"Automated exploit scanner ({scanner_sig})",
@@ -328,23 +360,24 @@ async def security_guard_middleware(request: Request, call_next):
                     duration_seconds=86400,
                     db=sec_db,
                 )
-                return _apply_security_headers(
-                    JSONResponse(status_code=403, content={"detail": "Access denied"}),
-                    path_lower,
-                )
+            return _apply_security_headers(
+                JSONResponse(status_code=403, content={"detail": "Access denied"}),
+                path_lower,
+            )
 
-            if _hide_public_docs:
-                cli_sig = is_cli_script_ua(user_agent)
-                if cli_sig:
-                    api_prefix = settings.API_V1_STR.lower()
-                    cli_ban_prefixes = (
-                        f"{api_prefix}/security-settings",
-                        f"{api_prefix}/storage-settings",
-                        f"{api_prefix}/auth/",
-                        f"{api_prefix}/orders",
-                        f"{api_prefix}/uploads",
-                    )
-                    if path_lower.startswith(cli_ban_prefixes):
+        if _hide_public_docs:
+            cli_sig = is_cli_script_ua(user_agent)
+            if cli_sig:
+                api_prefix = settings.API_V1_STR.lower()
+                cli_ban_prefixes = (
+                    f"{api_prefix}/security-settings",
+                    f"{api_prefix}/storage-settings",
+                    f"{api_prefix}/auth/",
+                    f"{api_prefix}/orders",
+                    f"{api_prefix}/uploads",
+                )
+                if path_lower.startswith(cli_ban_prefixes):
+                    with SessionLocal() as sec_db:
                         ban_attacker_ip(
                             client_ip,
                             reason=f"CLI script probing restricted endpoint ({cli_sig})",
@@ -353,16 +386,17 @@ async def security_guard_middleware(request: Request, call_next):
                             duration_seconds=86400,
                             db=sec_db,
                         )
-                        return _apply_security_headers(
-                            JSONResponse(status_code=403, content={"detail": "Access denied"}),
-                            path_lower,
-                        )
+                    return _apply_security_headers(
+                        JSONResponse(status_code=403, content={"detail": "Access denied"}),
+                        path_lower,
+                    )
 
-            is_honeypot = any(hp in path_lower for hp in _HONEYPOT_PATHS)
-            is_exploit_payload = any(
-                sig in path_lower or sig in query_lower for sig in _EXPLOIT_SIGNATURES
-            )
-            if is_honeypot or is_exploit_payload:
+        is_honeypot = any(hp in path_lower for hp in _HONEYPOT_PATHS)
+        is_exploit_payload = any(
+            sig in path_lower or sig in query_lower for sig in _EXPLOIT_SIGNATURES
+        )
+        if is_honeypot or is_exploit_payload:
+            with SessionLocal() as sec_db:
                 ban_attacker_ip(
                     client_ip,
                     reason="Honeypot or exploit payload probe",
@@ -371,28 +405,29 @@ async def security_guard_middleware(request: Request, call_next):
                     duration_seconds=86400,
                     db=sec_db,
                 )
-                return _apply_security_headers(
-                    JSONResponse(status_code=403, content={"detail": "Access denied"}),
-                    path_lower,
-                )
+            return _apply_security_headers(
+                JSONResponse(status_code=403, content={"detail": "Access denied"}),
+                path_lower,
+            )
 
-            # Mass-Delete Guard: 6+ DELETE calls on core entities within 60s revokes session & blocks IP
-            if request.method.upper() == "DELETE" and any(
-                path_lower.startswith(f"{settings.API_V1_STR.lower()}{prefix}")
-                for prefix in ("/products/", "/categories/", "/branches/", "/auth/users/")
-            ):
-                auth_header = request.headers.get("authorization") or ""
-                caller_uid = None
-                if auth_header.lower().startswith("bearer "):
-                    payload = decode_access_token(auth_header[7:].strip())
-                    if payload and payload.get("sub"):
-                        try:
-                            caller_uid = int(payload["sub"])
-                        except (TypeError, ValueError):
-                            caller_uid = None
-                burst_key = f"user:{caller_uid}" if caller_uid else f"ip:{client_ip}"
-                if check_rate_limit("mass_delete", burst_key, max_hits=5, window_seconds=60):
-                    revoked_email = "unauthenticated"
+        # Mass-Delete Guard: 6+ DELETE calls on core entities within 60s revokes session & blocks IP
+        if request.method.upper() == "DELETE" and any(
+            path_lower.startswith(f"{settings.API_V1_STR.lower()}{prefix}")
+            for prefix in ("/products/", "/categories/", "/branches/", "/auth/users/")
+        ):
+            auth_header = request.headers.get("authorization") or ""
+            caller_uid = None
+            if auth_header.lower().startswith("bearer "):
+                payload = decode_access_token(auth_header[7:].strip())
+                if payload and payload.get("sub"):
+                    try:
+                        caller_uid = int(payload["sub"])
+                    except (TypeError, ValueError):
+                        caller_uid = None
+            burst_key = f"user:{caller_uid}" if caller_uid else f"ip:{client_ip}"
+            if check_rate_limit("mass_delete", burst_key, max_hits=5, window_seconds=60):
+                revoked_email = "unauthenticated"
+                with SessionLocal() as sec_db:
                     if caller_uid:
                         compromised = sec_db.query(User).filter(User.id == caller_uid).first()
                         if compromised:
@@ -408,13 +443,13 @@ async def security_guard_middleware(request: Request, call_next):
                         duration_seconds=3600,
                         db=sec_db,
                     )
-                    return _apply_security_headers(
-                        JSONResponse(
-                            status_code=403,
-                            content={"detail": "Mass-Delete Guard triggered: session revoked and IP blocked."},
-                        ),
-                        path_lower,
-                    )
+                return _apply_security_headers(
+                    JSONResponse(
+                        status_code=403,
+                        content={"detail": "Mass-Delete Guard triggered: session revoked and IP blocked."},
+                    ),
+                    path_lower,
+                )
 
     flood_retry = check_rate_limit("global_ip", client_ip, max_hits=180, window_seconds=60)
     if flood_retry:

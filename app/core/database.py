@@ -9,13 +9,14 @@ _connect_args = (
     else {}
 )
 
-# PostgreSQL connection engine with connection recycling (no per-checkout SELECT 1 RTT)
+# PostgreSQL connection engine with LIFO warm-connection reuse (no per-checkout SELECT 1 RTT)
 engine = create_engine(
     settings.SQLALCHEMY_DATABASE_URI,
     pool_size=10,
     max_overflow=20,
     pool_recycle=120,
     pool_pre_ping=False,
+    pool_use_lifo=True,
     connect_args=_connect_args,
     echo=False,
 )

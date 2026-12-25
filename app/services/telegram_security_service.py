@@ -479,6 +479,13 @@ def check_rate_limit(bucket: str, key: str, max_hits: int, window_seconds: int) 
     return None
 
 
+def needs_ban_cache_sync() -> bool:
+    """Return True only when the 60s in-memory ban cache needs a DB refresh."""
+    now = time.time()
+    with _LOCK:
+        return (now - _UNBANNED_CACHE_SYNCED_AT) >= 60.0
+
+
 def _sync_bans_from_db_if_needed(db) -> None:
     global _UNBANNED_CACHE_SYNCED_AT
     now = time.time()
@@ -504,12 +511,13 @@ def _sync_bans_from_db_if_needed(db) -> None:
 
 
 def is_ip_banned(ip: str, db=None) -> Optional[Tuple[str, int]]:
-    """Return (reason, remaining_seconds) if IP is currently auto-banned."""
+    """Return (reason, remaining_seconds) if IP is currently auto-banned (O(1) RAM lookup)."""
     if not ip or ip == "unknown":
         return None
     if _trust_cloudflare_headers() and _is_cloudflare_edge_ip(ip):
         return None
-    _sync_bans_from_db_if_needed(db)
+    if db is not None:
+        _sync_bans_from_db_if_needed(db)
     now = time.time()
     with _LOCK:
         entry = _BANNED_IPS.get(ip)
@@ -518,23 +526,6 @@ def is_ip_banned(ip: str, db=None) -> Optional[Tuple[str, int]]:
             if until > now:
                 return reason, max(1, int(until - now))
             _BANNED_IPS.pop(ip, None)
-
-    if db is not None:
-        try:
-            from app.models.blocked_ip import BlockedIP
-
-            row = db.query(BlockedIP).filter(BlockedIP.ip_address == ip).first()
-            if row and row.blocked_until:
-                until_dt = row.blocked_until
-                if until_dt.tzinfo is None:
-                    until_dt = until_dt.replace(tzinfo=timezone.utc)
-                rem = int(until_dt.timestamp() - now)
-                if rem > 0:
-                    with _LOCK:
-                        _BANNED_IPS[ip] = (until_dt.timestamp(), row.reason)
-                    return row.reason, rem
-        except Exception:
-            pass
     return None
 
 
@@ -691,6 +682,9 @@ def list_banned_ips(db=None) -> List[Dict[str, object]]:
         ]
 
 
+_PROCESS_STARTED_AT = time.time()
+
+
 def check_login_blocked(ip: str, email: str, db=None) -> Optional[int]:
     """Return remaining block seconds if IP or email is currently rate-limited."""
     now = time.time()
@@ -703,7 +697,9 @@ def check_login_blocked(ip: str, email: str, db=None) -> Optional[int]:
             if key in _BLOCKED_UNTIL:
                 del _BLOCKED_UNTIL[key]
 
-    if db is not None:
+    # Only fall back to DB during cold-start window (survives server restarts);
+    # after WINDOW_SECONDS of uptime, in-memory _BLOCKED_UNTIL is authoritative.
+    if db is not None and (now - _PROCESS_STARTED_AT) <= WINDOW_SECONDS:
         try:
             from datetime import timedelta
             from sqlalchemy import or_

@@ -1,8 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Query
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status, Query
 from sqlalchemy.orm import Session
 from typing import List
-from app.core.cache import cache_get, cache_set, invalidate_catalog_cache
+from app.core.cache import cache_get, cache_set_json_bytes, invalidate_catalog_cache
 from app.core.database import get_db
 from app.models.branch import Branch
 from app.schemas.branch import BranchCreate, BranchUpdate, BranchResponse
@@ -13,9 +12,12 @@ from app.services.telegram_security_service import send_security_alert
 
 router = APIRouter(prefix="/branches", tags=["Branches"])
 
+_PUBLIC_CACHE_HEADER = "public, max-age=60, stale-while-revalidate=120"
+
 @router.get("", response_model=List[BranchResponse])
 @router.get("/", response_model=List[BranchResponse])
 def get_branches(
+    request: Request,
     active_only: bool = Query(False, description="Filter only active branches"),
     db: Session = Depends(get_db)
 ):
@@ -23,14 +25,17 @@ def get_branches(
     cache_key = f"branches:list:{active_only}"
     cached = cache_get(cache_key)
     if cached is not None:
-        return JSONResponse(content=cached)
+        body, etag = cached
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag, "Cache-Control": _PUBLIC_CACHE_HEADER})
+        return Response(content=body, media_type="application/json", headers={"ETag": etag, "Cache-Control": _PUBLIC_CACHE_HEADER})
     query = db.query(Branch)
     if active_only:
         query = query.filter(Branch.is_active == True)
     rows = query.order_by(Branch.name.asc()).all()
     serialized = [BranchResponse.model_validate(r).model_dump(mode="json") for r in rows]
-    cache_set(cache_key, serialized, ttl_seconds=120.0)
-    return JSONResponse(content=serialized)
+    body, etag = cache_set_json_bytes(cache_key, serialized, ttl_seconds=120.0)
+    return Response(content=body, media_type="application/json", headers={"ETag": etag, "Cache-Control": _PUBLIC_CACHE_HEADER})
 
 @router.get("/{branch_id}", response_model=BranchResponse)
 def get_branch_by_id(branch_id: int, db: Session = Depends(get_db)):

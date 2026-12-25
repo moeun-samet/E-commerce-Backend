@@ -11,7 +11,7 @@ from app.core.config import settings
 from app.core.database import Base
 from app.models.blocked_ip import BlockedIP
 from app.models.user import User, UserRole
-from app.routers.auth import create_user, user_register
+from app.routers.auth import create_user, require_driver, user_register
 from app.schemas.auth import CreateUserRequest, RegisterRequest
 from app.services import telegram_security_service as sec
 
@@ -175,6 +175,53 @@ class SecurityHardeningTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as exc:
                 user_register(payload, http_req, db=self.session)
             self.assertEqual(exc.exception.status_code, 400)
+
+    def test_register_blocks_dummy_domains_on_render_even_in_dev(self):
+        payload = RegisterRequest(
+            email="i55probe@example.com",
+            password="password123",
+            full_name="I55 Probe",
+        )
+        http_req = _fake_request(headers={"X-Forwarded-For": "203.0.113.21"})
+        with patch.object(settings, "ENVIRONMENT", "development"), patch.dict(os.environ, {"RENDER": "true"}):
+            with self.assertRaises(HTTPException) as exc:
+                user_register(payload, http_req, db=self.session)
+            self.assertEqual(exc.exception.status_code, 400)
+
+    def test_cli_script_ua_detection_allows_mobile_and_browsers(self):
+        self.assertEqual(sec.is_cli_script_ua("curl/7.88.1"), "curl/")
+        self.assertEqual(sec.is_cli_script_ua("python-requests/2.31.0"), "python-requests/")
+        self.assertIsNone(sec.is_cli_script_ua("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)"))
+        self.assertIsNone(sec.is_cli_script_ua("Dart/3.4 (dart:io)"))
+        self.assertIsNone(sec.is_cli_script_ua("okhttp/4.12.0"))
+
+    @patch.object(sec, "send_security_alert")
+    @patch("app.services.location_service.enrich_blocked_ip_async")
+    def test_require_driver_alerts_and_auto_bans_on_third_probe(self, _mock_enrich, mock_alert):
+        customer = User(
+            email="probe@realmail.com",
+            full_name="Probe",
+            role=UserRole.CUSTOMER.value,
+            is_active=True,
+            token_version=1,
+        )
+        self.session.add(customer)
+        self.session.commit()
+        self.session.refresh(customer)
+
+        req = _fake_request(
+            headers={"X-Forwarded-For": "104.22.66.118", "User-Agent": "curl/7.88.1"},
+            path="/api/v1/orders/driver/assigned",
+        )
+        for _ in range(3):
+            with self.assertRaises(HTTPException) as exc:
+                require_driver(request=req, db=self.session, current_user=customer)
+            self.assertEqual(exc.exception.status_code, 403)
+
+        self.assertEqual(mock_alert.call_count, 3)
+        self.session.refresh(customer)
+        self.assertEqual(customer.token_version, 2)
+        self.assertIsNotNone(sec.is_ip_banned("104.22.66.118", db=self.session))
 
 
 if __name__ == "__main__":

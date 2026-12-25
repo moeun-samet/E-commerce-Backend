@@ -24,6 +24,7 @@ from app.routers.auth import (
     decode_access_token,
     get_current_user,
     require_any_permission,
+    require_driver,
     require_permission,
     require_staff,
     user_has_permission,
@@ -465,7 +466,7 @@ def get_active_drivers(
 
 @router.get("/driver/assigned", response_model=List[OrderResponse])
 def get_driver_assigned_orders(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_driver),
     db: Session = Depends(get_db),
 ):
     if current_user.role != UserRole.DRIVER.value:
@@ -485,7 +486,7 @@ def get_driver_assigned_orders(
 def update_driver_location(
     order_id: int,
     location: DriverLocationUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_driver),
     db: Session = Depends(get_db),
 ):
     if current_user.role != UserRole.DRIVER.value:
@@ -530,7 +531,7 @@ def update_driver_location(
 @router.post("/{order_id}/driver/deliver", response_model=OrderResponse)
 def driver_mark_delivered(
     order_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_driver),
     db: Session = Depends(get_db),
 ):
     """🔒 Protected: Assigned driver marks an out-for-delivery order as DELIVERED."""
@@ -562,7 +563,7 @@ def driver_mark_delivered(
 @router.post("/{order_id}/driver/accept", response_model=OrderResponse)
 def driver_accept_order(
     order_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_driver),
     db: Session = Depends(get_db),
 ):
     """🔒 Protected: Assigned driver accepts a delivery assignment."""
@@ -591,7 +592,7 @@ def driver_accept_order(
 @router.post("/{order_id}/driver/decline", response_model=OrderResponse)
 def driver_decline_order(
     order_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_driver),
     db: Session = Depends(get_db),
 ):
     """🔒 Protected: Assigned driver declines an order so Admin can reassign."""

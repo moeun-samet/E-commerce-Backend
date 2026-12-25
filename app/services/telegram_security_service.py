@@ -120,11 +120,35 @@ def extract_trusted_client_ip(request) -> str:
     return "unknown"
 
 
+CLI_SCRIPT_UA_SIGNATURES = (
+    "curl/",
+    "wget/",
+    "httpie/",
+    "python-requests/",
+    "python-urllib/",
+    "aiohttp/",
+    "httpx/",
+    "libwww-perl",
+    "scrapy/",
+)
+
+
 def is_malicious_scanner_ua(user_agent: str) -> Optional[str]:
     ua_lower = (user_agent or "").lower()
     if not ua_lower:
         return None
     for sig in SCANNER_UA_SIGNATURES:
+        if sig in ua_lower:
+            return sig
+    return None
+
+
+def is_cli_script_ua(user_agent: str) -> Optional[str]:
+    """Detect CLI/script HTTP clients (curl, wget, python-requests) that real mobile/web users never send."""
+    ua_lower = (user_agent or "").lower()
+    if not ua_lower:
+        return None
+    for sig in CLI_SCRIPT_UA_SIGNATURES:
         if sig in ua_lower:
             return sig
     return None

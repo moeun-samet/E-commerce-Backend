@@ -1,4 +1,5 @@
 import json
+import os
 from types import SimpleNamespace
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -235,6 +236,26 @@ def require_admin(
         )
     return current_user
 
+
+def require_driver(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> User:
+    if current_user.role != UserRole.DRIVER.value:
+        record_unauthorized_access(
+            request=request,
+            user=current_user,
+            endpoint=request.url.path or "/driver",
+            alert_title="🚨 Unauthorized Driver Endpoint Access",
+            db=db,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Driver access required",
+        )
+    return current_user
+
 def ensure_active_admin_remains(db: Session, target_user: User) -> None:
     if target_user.role != UserRole.ADMIN.value or not target_user.is_active:
         return
@@ -433,7 +454,7 @@ def user_register(request: RegisterRequest, http_request: Request, db: Session =
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Please provide a valid email address"
         )
-    if settings.ENVIRONMENT.strip().lower() == "production":
+    if settings.ENVIRONMENT.strip().lower() == "production" or bool(os.getenv("RENDER")):
         email_domain = email_clean.rsplit("@", 1)[-1]
         if email_domain in _BLOCKED_PROD_EMAIL_DOMAINS or email_domain.endswith((".example", ".test", ".invalid", ".local")):
             raise HTTPException(

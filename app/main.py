@@ -30,6 +30,7 @@ from app.services.telegram_security_service import (
     ban_attacker_ip,
     check_rate_limit,
     extract_trusted_client_ip,
+    is_cli_script_ua,
     is_ip_banned,
     is_malicious_scanner_ua,
     prewarm_telegram_connection,
@@ -321,6 +322,55 @@ async def security_guard_middleware(request: Request, call_next):
                     JSONResponse(status_code=403, content={"detail": "Access denied"}),
                     path_lower,
                 )
+
+            if _hide_public_docs:
+                cli_sig = is_cli_script_ua(user_agent)
+                if cli_sig:
+                    api_prefix = settings.API_V1_STR.lower()
+                    instant_ban_prefixes = (
+                        f"{api_prefix}/security-settings",
+                        f"{api_prefix}/storage-settings",
+                        f"{api_prefix}/auth/users",
+                        f"{api_prefix}/auth/activity-logs",
+                        f"{api_prefix}/auth/admin-login",
+                    )
+                    block_prefixes = (
+                        f"{api_prefix}/auth/register",
+                        f"{api_prefix}/auth/login",
+                        f"{api_prefix}/auth/google",
+                        f"{api_prefix}/orders",
+                        f"{api_prefix}/uploads",
+                    )
+                    if path_lower.startswith(instant_ban_prefixes):
+                        ban_attacker_ip(
+                            client_ip,
+                            reason=f"CLI script probing restricted endpoint ({cli_sig})",
+                            path=request.url.path,
+                            user_agent=user_agent,
+                            duration_seconds=86400,
+                            db=sec_db,
+                        )
+                        return _apply_security_headers(
+                            JSONResponse(status_code=403, content={"detail": "Access denied"}),
+                            path_lower,
+                        )
+                    if path_lower.startswith(block_prefixes):
+                        if check_rate_limit("cli_probe", client_ip, max_hits=2, window_seconds=300):
+                            ban_attacker_ip(
+                                client_ip,
+                                reason=f"Repeated CLI script probing on auth/order endpoints ({cli_sig})",
+                                path=request.url.path,
+                                user_agent=user_agent,
+                                duration_seconds=86400,
+                                db=sec_db,
+                            )
+                        return _apply_security_headers(
+                            JSONResponse(
+                                status_code=403,
+                                content={"detail": "Automated CLI requests are not permitted on this endpoint"},
+                            ),
+                            path_lower,
+                        )
 
             is_honeypot = any(hp in path_lower for hp in _HONEYPOT_PATHS)
             is_exploit_payload = any(

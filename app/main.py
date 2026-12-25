@@ -197,6 +197,16 @@ _EXPLOIT_SIGNATURES = (
     "${jndi:",
 )
 
+_BENIGN_BROWSER_404_PATHS = (
+    "/favicon.ico",
+    "/robots.txt",
+    "/sitemap.xml",
+    "/manifest.json",
+    "/browserconfig.xml",
+    "/.well-known/apple-app-site-association",
+    "/.well-known/assetlinks.json",
+)
+
 
 def _apply_security_headers(response, path_lower: str = ""):
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -453,21 +463,49 @@ async def security_guard_middleware(request: Request, call_next):
 
     response = await call_next(request)
 
-    if response.status_code == 404 and path_lower.startswith("/api/"):
-        if check_rate_limit("404_probe", client_ip, max_hits=12, window_seconds=60):
+    if response.status_code == 404:
+        matched_route = request.scope.get("route")
+        is_benign_404 = (
+            path_lower in _BENIGN_BROWSER_404_PATHS
+            or path_lower.startswith("/apple-touch-icon")
+        )
+        is_render_health = user_agent.lower().startswith("render/")
+        if (
+            matched_route is None
+            and _hide_public_docs
+            and request.method.upper() != "OPTIONS"
+            and not is_benign_404
+            and not is_render_health
+        ):
             with SessionLocal() as sec_db:
-                ban_attacker_ip(
-                    client_ip,
-                    reason="Directory brute-force (12+ 404 probes/min)",
-                    path=request.url.path,
-                    user_agent=user_agent,
-                    duration_seconds=86400,
-                    db=sec_db,
+                if not _has_admin_recovery_token(request, sec_db):
+                    ban_attacker_ip(
+                        client_ip,
+                        reason=f"Endpoint scan on unknown path ({request.method.upper()} {request.url.path})",
+                        path=request.url.path,
+                        user_agent=user_agent,
+                        duration_seconds=86400,
+                        db=sec_db,
+                    )
+                    return _apply_security_headers(
+                        JSONResponse(status_code=403, content={"detail": "Access denied"}),
+                        path_lower,
+                    )
+        elif path_lower.startswith("/api/"):
+            if check_rate_limit("404_probe", client_ip, max_hits=12, window_seconds=60):
+                with SessionLocal() as sec_db:
+                    ban_attacker_ip(
+                        client_ip,
+                        reason="Directory brute-force (12+ 404 probes/min)",
+                        path=request.url.path,
+                        user_agent=user_agent,
+                        duration_seconds=86400,
+                        db=sec_db,
+                    )
+                return _apply_security_headers(
+                    JSONResponse(status_code=403, content={"detail": "Access denied"}),
+                    path_lower,
                 )
-            return _apply_security_headers(
-                JSONResponse(status_code=403, content={"detail": "Access denied"}),
-                path_lower,
-            )
 
     if response.status_code == 403 and path_lower.startswith("/api/"):
         if check_rate_limit("403_probe", client_ip, max_hits=5, window_seconds=300):
